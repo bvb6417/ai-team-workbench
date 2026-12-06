@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# Runtime data & local workspaces (never commit personal chats/files)
+data/
+_mobile_uploads/
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Build outputs & binaries
+build/
+dist/
+*.spec
+*.exe
+*.apk
+*.apk.idsig
+mobile_android/build/
+mobile_android/libs/
+
+# Private signing keys & secrets
+*.jks
+*.keystore
+*.pem
+*.key
+.env
+.env.*
+
+# Optional local user avatar override
+assets/avatars/user.png
+
+# IDE & OS
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store
