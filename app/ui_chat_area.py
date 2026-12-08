@@ -2178,6 +2178,199 @@ class _MessageRow:
         self.last_used: int = 0
 
 
+class _VirtualChatViewport(tk.Frame):
+    """Frame-based virtualized viewport for chat rows using place() instead of Canvas.create_window().
+
+    Avoids tk-native-win's Canvas DisplayWinItem WS_EX_COMPOSITED + synchronous RedrawWindow pass,
+    which conflicts with TkTextNativePaint skipping tk.Text widgets that hold embedded images/windows
+    (tables, code cards, inline icons, emoji) and causes solid black rectangles while scrolling.
+    """
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        background: str = CHAT_BG,
+        yscrollcommand: Callable[[str, str], None] | None = None,
+        **_kwargs,
+    ) -> None:
+        super().__init__(master, bg=background, borderwidth=0, highlightthickness=0)
+        self._yscrollcommand = yscrollcommand
+        self._scroll_y: int = 0
+        self._scroll_h: int = 0
+        self._next_id: int = 1
+        # item_id -> [widget, content_x, content_y, width, anchor, last_placed_y]
+        self._items: dict[int, list] = {}
+        self._overlay_widget: tk.Widget | None = None
+        self.bind("<Configure>", self._on_viewport_configure, add="+")
+
+    def set_overlay_widget(self, widget: tk.Widget | None) -> None:
+        self._overlay_widget = widget
+
+    def configure(self, cnf=None, **kw):  # type: ignore[override]
+        if "yscrollcommand" in kw:
+            self._yscrollcommand = kw.pop("yscrollcommand")
+        if "scrollregion" in kw:
+            sr = kw.pop("scrollregion")
+            if sr is not None and len(sr) >= 4:
+                self._scroll_h = max(0, int(round(float(sr[3]) - float(sr[1]))))
+                self._clamp_and_notify(reposition=True)
+        if kw or cnf:
+            return super().configure(cnf, **kw)
+        return None
+
+    config = configure
+
+    def _view_h(self) -> int:
+        return max(1, self.winfo_height())
+
+    def _max_y(self) -> int:
+        return max(0, self._scroll_h - self._view_h())
+
+    def canvasy(self, screeny: int | float) -> float:
+        return float(self._scroll_y + int(screeny))
+
+    def create_window(
+        self,
+        coords: tuple[int | float, int | float],
+        *,
+        window: tk.Widget,
+        anchor: str = "nw",
+        width: int | float = 0,
+    ) -> int:
+        wid = self._next_id
+        self._next_id += 1
+        x = int(round(coords[0]))
+        y = int(round(coords[1]))
+        w = int(round(width)) if width else max(1, self.winfo_width())
+        py = y - self._scroll_y
+        self._items[wid] = [window, x, y, w, anchor, py]
+        window.place(x=x, y=py, width=w, anchor=anchor)
+        overlay = self._overlay_widget
+        if overlay is not None and overlay is not window:
+            try:
+                if overlay.winfo_exists():
+                    window.lower(overlay)
+            except tk.TclError:
+                pass
+        return wid
+
+    def coords(self, wid: int, x: int | float, y: int | float) -> None:
+        rec = self._items.get(wid)
+        if rec is None:
+            return
+        win = rec[0]
+        ix = int(round(x))
+        iy = int(round(y))
+        py = iy - self._scroll_y
+        changed = (ix != rec[1]) or (py != rec[5])
+        rec[1] = ix
+        rec[2] = iy
+        rec[5] = py
+        if changed:
+            try:
+                if win.winfo_exists():
+                    win.place_configure(x=ix, y=py)
+            except tk.TclError:
+                pass
+
+    def itemconfigure(self, wid: int, *, width: int | float | None = None) -> None:
+        rec = self._items.get(wid)
+        if rec is None or width is None:
+            return
+        w = int(round(width))
+        if w != rec[3]:
+            rec[3] = w
+            win = rec[0]
+            try:
+                if win.winfo_exists():
+                    win.place_configure(width=w)
+            except tk.TclError:
+                pass
+
+    def delete(self, wid: int) -> None:
+        rec = self._items.pop(wid, None)
+        if rec is None:
+            return
+        win = rec[0]
+        try:
+            if win.winfo_exists():
+                win.place_forget()
+        except tk.TclError:
+            pass
+
+    def _reposition_all(self) -> None:
+        sy = self._scroll_y
+        for rec in self._items.values():
+            win, x, y, _w, _anc, last_py = rec
+            py = y - sy
+            if py == last_py:
+                continue
+            rec[5] = py
+            try:
+                if win.winfo_exists():
+                    win.place_configure(x=x, y=py)
+            except tk.TclError:
+                pass
+
+    def _notify_yscroll(self) -> None:
+        if not self._yscrollcommand:
+            return
+        vh = self._view_h()
+        th = max(vh, self._scroll_h, 1)
+        first = max(0.0, min(1.0, self._scroll_y / float(th)))
+        last = max(first, min(1.0, (self._scroll_y + vh) / float(th)))
+        self._yscrollcommand(f"{first:.6f}", f"{last:.6f}")
+
+    def _clamp_and_notify(self, *, reposition: bool = True) -> None:
+        old = self._scroll_y
+        self._scroll_y = max(0, min(self._max_y(), self._scroll_y))
+        if reposition and self._scroll_y != old:
+            self._reposition_all()
+        self._notify_yscroll()
+
+    def _on_viewport_configure(self, _event=None) -> None:
+        self._clamp_and_notify(reposition=True)
+
+    def yview(self, *args):
+        if not args:
+            vh = self._view_h()
+            th = max(vh, self._scroll_h, 1)
+            first = max(0.0, min(1.0, self._scroll_y / float(th)))
+            last = max(first, min(1.0, (self._scroll_y + vh) / float(th)))
+            return (first, last)
+        op = args[0]
+        if op == "moveto":
+            frac = float(args[1])
+            vh = self._view_h()
+            th = max(vh, self._scroll_h, 1)
+            target = int(round(frac * th))
+            new_y = max(0, min(self._max_y(), target))
+            if new_y != self._scroll_y:
+                self._scroll_y = new_y
+                self._reposition_all()
+            self._notify_yscroll()
+        elif op == "scroll":
+            n = int(args[1])
+            what = str(args[2]) if len(args) >= 3 else "units"
+            if what == "pages":
+                delta = n * max(1, int(self._view_h() * 0.9))
+            else:
+                delta = n
+            new_y = max(0, min(self._max_y(), self._scroll_y + delta))
+            if new_y != self._scroll_y:
+                self._scroll_y = new_y
+                self._reposition_all()
+            self._notify_yscroll()
+        return None
+
+    def yview_moveto(self, frac: float) -> None:
+        self.yview("moveto", frac)
+
+    def yview_scroll(self, n: int, what: str) -> None:
+        self.yview("scroll", n, what)
+
+
 class ChatMessageArea(ttk.Frame):
     """Scrollable WeChat chat canvas with lazy materialization, O(log N) viewport windowing, and coalesced 1px scroll."""
 
@@ -2231,12 +2424,9 @@ class ChatMessageArea(ttk.Frame):
         style = ttk.Style(self)
         style.configure("ChatCanvas.Vertical.TScrollbar", background=CHAT_BG, troughcolor=CHAT_BG)
 
-        self.canvas = tk.Canvas(
+        self.canvas = _VirtualChatViewport(
             self,
             background=CHAT_BG,
-            highlightthickness=0,
-            borderwidth=0,
-            yscrollincrement=1,
         )
         self.bar = ttk.Scrollbar(
             self,
@@ -2249,9 +2439,10 @@ class ChatMessageArea(ttk.Frame):
         self.canvas.configure(yscrollcommand=self._on_yscroll)
         self.canvas.pack(side="left", fill="both", expand=True)
 
-        # Pin font handles on offscreen hidden Canvas items so WinFont/MeasureCache survive conversation switches.
+        # Pin font handles on an unmapped offscreen Canvas so WinFont/MeasureCache survive conversation switches.
+        self._font_pin_canvas = tk.Canvas(self, width=1, height=1, highlightthickness=0, borderwidth=0)
         for fnt in (self._body_font, self._bold_font, self._code_font, self._small_font, *self._md_fonts.values()):
-            self.canvas.create_text(-9999, -9999, text="A", font=fnt, state="hidden")
+            self._font_pin_canvas.create_text(-9999, -9999, text="A", font=fnt, state="hidden")
 
         # Floating "jump to latest message" button (shown whenever scrolled above bottom)
         self._jump_btn_wrap = tk.Frame(
@@ -2261,6 +2452,7 @@ class ChatMessageArea(ttk.Frame):
             highlightthickness=1,
             bd=0,
         )
+        self.canvas.set_overlay_widget(self._jump_btn_wrap)
         self._jump_btn_lbl = tk.Label(
             self._jump_btn_wrap,
             text="↓ 最新消息",
@@ -3034,7 +3226,13 @@ class ChatMessageArea(ttk.Frame):
         self._pin_bottom = False
         self._mark_scrolling()
         self.canvas.yview(*args)
-        self._schedule_viewport_sync()
+        if self._viewport_job is not None:
+            try:
+                self.after_cancel(self._viewport_job)
+            except tk.TclError:
+                pass
+            self._viewport_job = None
+        self._sync_visible_rows(measure_mapped=False)
 
     def _on_yscroll(self, first: str, last: str) -> None:
         self.bar.set(first, last)
@@ -3236,7 +3434,7 @@ class ChatMessageArea(ttk.Frame):
         vis_pad = self.px(180)
         vis_top = max(0.0, v_top - vis_pad)
         vis_bot = v_bot + vis_pad
-        unmount_pad = max(int(ch * 1.25), self.px(760))
+        unmount_pad = max(int(ch * 0.45), self.px(360))
         unmount_top = v_top - unmount_pad
         unmount_bot = v_bot + unmount_pad
 
