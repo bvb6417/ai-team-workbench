@@ -9,6 +9,37 @@
 > [!WARNING]
 > **关于 Claude Code 的使用风险提示**：**不建议通过本程序使用 Claude Code**。如仍选择通过本程序调用 Claude Code，由此导致的账号封禁或任何其他后果均由使用者自行承担，与本程序及作者无关。
 
+## 界面预览
+
+### Windows 桌面端
+
+| 多 AI 群聊工作台（时间线过程折叠 · 代码块 · 表格 · LaTeX 公式） |
+| :---: |
+| ![桌面端主工作台](docs/screenshots/desktop-chat.png) |
+
+| 双端同步过程询问 / 选项确认弹窗 | AI 员工团队、引擎探测与额度查询 |
+| :---: | :---: |
+| ![桌面端过程确认弹窗](docs/screenshots/desktop-question-modal.png) | ![AI 员工与引擎配置](docs/screenshots/desktop-employees.png) |
+
+### Android 手机伴侣端
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile-chat.png" width="260" alt="手机端群聊与离线 KaTeX 渲染" /><br/>
+      <sub>群聊流式回复、离线 KaTeX 与快捷 @ 栏</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile-question.png" width="260" alt="手机端同步过程询问弹窗" /><br/>
+      <sub>桌面 / 手机双端同步过程询问弹窗</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/mobile-drawer.png" width="260" alt="手机端项目与本机外部会话抽屉" /><br/>
+      <sub>项目对话树与本机 CLI/App 会话抽屉</sub>
+    </td>
+  </tr>
+</table>
+
 ## 核心特性
 
 ### 1. 多 AI CLI 群聊编排
@@ -51,9 +82,10 @@ python main.py
 > - `matplotlib` / `numpy` 用于桌面端 LaTeX 公式渲染，`edge-tts` 用于手机端语音播报合成；未安装时对应功能会自动降级，不影响主聊天流程。
 > - 如需手机端公网直连，可将 `cloudflared.exe` 放在程序根目录、`bin/` 目录或系统 `PATH` 中；未放置时会自动回退内置 OpenSSH 隧道。
 
-## 构建 Android 手机端（可选）
+## 构建或安装 Android 手机端（可选）
 
-`mobile_android/` 采用纯官方 Android SDK 34 工具链（`aapt2`、`javac`、`d8`、`zipalign`、`apksigner`）直出 APK，**不依赖 Gradle**。
+- **直接安装**：可前往本仓库 [Releases](https://github.com/bvb6417/ai-team-workbench/releases) 下载已编译签名的 `AI员工群手机端.apk` 安装到 Android 手机。
+- **源码自编译**：`mobile_android/` 采用纯官方 Android SDK 34 工具链（`aapt2`、`javac`、`d8`、`zipalign`、`apksigner`）直出 APK，**不依赖 Gradle**。
 
 ### 前置准备
 1. 安装 JDK 17+（确保 `java`、`javac`、`keytool` 在 `PATH` 中）与 Android SDK 34（`ANDROID_HOME` 或 `%LOCALAPPDATA%\Android\Sdk` 下包含 `platforms/android-34/android.jar` 及对应 `build-tools`）。
@@ -71,6 +103,48 @@ python mobile_android/build_apk.py
 ```
 
 构建完成后会在项目根目录生成 `AI员工群手机端.apk`。请勿将个人签名文件 `*.jks` 提交至公开仓库。
+
+## 测试与使用案例
+
+以下 5 组端到端案例覆盖了无 CLI 体验、多 AI 协作、双端同步弹窗、额度查询及手机远程控制，克隆项目后可直接逐项验证：
+
+### 案例 1：零 CLI 模拟演示模式（界面与编排冒烟测试）
+- **适用前提**：未安装任何 AI CLI，仅安装 `requirements.txt` 即可执行。
+- **操作步骤**：
+  1. 启动 `python main.py`，进入左侧栏「系统设置」，开启 **「模拟演示模式」**。
+  2. 点击左侧项目树右上角 `+` 新建项目并绑定任意空文件夹，输入 `@Codex @Antigravity 请输出一段带 Python 代码、Markdown 表格和公式的示例回答` 发送。
+- **预期结果**：两位员工按右侧抽屉设置的「顺序接力」或「并行派发」模式依次流式输出，聊天气泡正确渲染代码块、GFM 表格与 LaTeX 公式；不发起任何真实 CLI 调用。
+
+### 案例 2：多 AI 协作评审、增量续聊与中途纠偏
+- **适用前提**：本机已安装并登录至少两个 CLI（推荐 `agy` + `codex` 或 `dsh`）。
+- **操作步骤**：
+  1. 新建项目并绑定待审代码目录，关闭模拟模式，发送：`@Codex @Antigravity 扫描当前目录并分析核心性能瓶颈，给出优化方案与实测对比表。`
+  2. 在运行过程中观察气泡顶部的折叠式时间线摘要（如 `已工作 4s · 2 步 · 查阅文件、运行命令`），点击可展开查看详细工具调用与思考记录。
+  3. 后续直接发送不带 `@` 的追问（如 `补充针对空输入和大数据量的单元测试`）；若某员工正在执行，可在输入框选择「立即插话（Steer）」或「排队续接」。
+- **预期结果**：首轮由指定两位员工并行/串行协作，后续追问自动延续上次会话 ID（Session Resume）增量同步上下文；中途插话与排队状态在输入框上方实时展示且可随时中止。
+
+### 案例 3：运行中过程询问与工具审批双端同步
+- **适用前提**：启用支持过程提问/审批的引擎（`Antigravity`、`Codex` 或 `DeepSeek Harness`），可选同时连接 Android 手机端。
+- **操作步骤**：
+  1. 发送需要多选确认或执行授权的指令，例如：`@Antigravity 请先通过过程选择框让我确认落盘方案，等待我选择后再继续执行。`
+  2. AI 在回合中途发起多选项询问或命令审批请求，桌面端自动弹出分步确认弹窗；如已配对手机端，手机界面同步弹出底部交互卡片。
+  3. 在桌面端或手机端任选一端完成选项勾选（或填写「其他补充」自定义文本）并提交。
+- **预期结果**：提交后另一端弹窗自动同步关闭，AI 收到确切选择结果并直接继续完成当前回合，不会提前中断对话。
+
+### 案例 4：账号剩余额度查询与模型 / 思考强度热切换
+- **适用前提**：本机已登录 `Codex` 或 `Antigravity (agy ≥ 1.5.22)`。
+- **操作步骤**：
+  1. 进入左侧栏「AI 员工团队」，点击 Codex 或 Antigravity 卡片右上角 **「查询额度」**（或在手机端点击底栏对应员工标签打开快捷面板后点击查额度）。
+  2. 在聊天气泡下方输入栏右键点击任意员工头像，切换模型、思考强度（如 `low / medium / high / xhigh`）或 Codex `Fast` 速度档位。
+- **预期结果**：无需发起对话回合即可返回 5 小时 / 每周额度剩余百分比与重置时间（Codex 实时接口不可用时自动回退最近会话快照）；切换模型/档位即时生效并推送至已连接手机端。
+
+### 案例 5：Android 伴侣端硬件密钥配对、公网穿透与语音朗读
+- **适用前提**：手机已安装 `AI员工群手机端.apk`，电脑与手机位于同一局域网（或开启公网穿透测试 4G/5G 访问）。
+- **操作步骤**：
+  1. 在桌面端左侧栏进入「手机远程与信任设备」，开启远程服务（如需外网访问则开启公网 HTTPS 隧道，自动并行竞速 Cloudflare 与 OpenSSH 隧道）。
+  2. 打开手机 App 扫描桌面端配对二维码；电脑端收到设备型号、Android ID 与 Keystore 公钥指纹审批横幅后点击 **「批准信任」**。
+  3. 在手机端切入对话发送消息、上传图片/文件，并点击右上角 **「朗读」** 按钮测试 Edge Neural TTS 语音合成与锁屏后台保活播报。
+- **预期结果**：配对成功后所有请求均通过 Android Keystore ECDSA P-256 签名鉴权；手机端实时同步流式输出、离线 KaTeX 公式与本地图片缓存，切回前台自动毫秒级重连。
 
 ## 目录结构
 
@@ -98,6 +172,7 @@ ai-team-workbench/
 │   ├── markdown_render.py      # Markdown 块级解析器
 │   └── latex_render.py         # LaTeX 高分屏公式渲染器
 ├── assets/                     # 应用图标与默认引擎头像
+├── docs/screenshots/           # README 展示用桌面端与手机端脱敏截图
 └── mobile_android/             # 原生 Android 伴侣端源码、WebView UI、离线 KaTeX 与构建脚本
 ```
 
