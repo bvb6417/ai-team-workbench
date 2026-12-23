@@ -122,6 +122,7 @@ class Employee:
     enabled: bool = True
     extra_args: str = ""
     avatar_path: str = ""
+    codex_speed: str = ""  # "" inherits Codex settings, "default" forces standard, "fast" requests priority
 
     @property
     def is_builtin(self) -> bool:
@@ -147,7 +148,7 @@ class Project:
     description: str = ""
     dispatch_mode: str = "sequential"  # "sequential" | "parallel"
     default_target: str = "sticky_last"  # fixed sticky_last (first message without @ does not invoke any model)
-    auto_relay: bool = False
+    auto_relay: bool = True
     max_relay_rounds: int = 2
     pinned: bool = False
     collapsed: bool = False
@@ -203,6 +204,7 @@ class ChatMessage:
     timestamp: str = field(default_factory=now_iso)
     status: str = "done"  # "streaming" | "done" | "error" | "stopped"
     tool_events: list[str] = field(default_factory=list)
+    timeline: list[dict[str, Any]] = field(default_factory=list)
     meta: str = ""
     simulated: bool = False
     attachments: list[str] = field(default_factory=list)
@@ -265,7 +267,7 @@ class AppSettings:
     user_name: str = "我"
     user_avatar_path: str = ""
     default_workdir: str = ""
-    timeout_seconds: int = 600
+    timeout_seconds: int = 0
     context_messages: int = 16
     context_max_chars: int = 12000
     use_session_resume: bool = True
@@ -274,6 +276,8 @@ class AppSettings:
     remote_enabled: bool = False
     remote_port: int = 18765
     remote_prefix: str = ""
+    composer_height: int = 168
+    claude_interactive_migrated: bool = False
     engines: dict[str, EngineConfig] = field(default_factory=dict)
 
     def ensure_defaults(self, fallback_workdir: str) -> None:
@@ -297,7 +301,7 @@ class AppSettings:
             "claude": EngineConfig(
                 engine="claude",
                 executable="",
-                backend="cli",
+                backend="interactive",
                 default_model="",
                 permission_mode="accept_edit",
             ),
@@ -326,6 +330,14 @@ class AppSettings:
             ds.default_model = ""
         if not ds.permission_mode or ds.permission_mode == "default":
             ds.permission_mode = "full_auto"
+        cl = self.engines["claude"]
+        if not self.claude_interactive_migrated:
+            if cl.backend in ("", "cli"):
+                cl.backend = "interactive"
+            self.claude_interactive_migrated = True
+        if cl.backend not in ("interactive", "cli"):
+            cl.backend = "interactive"
+        self.composer_height = max(112, min(520, int(self.composer_height or 168)))
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -401,7 +413,7 @@ def build_default_seed(
         description="",
         dispatch_mode="sequential",
         default_target="sticky_last",
-        auto_relay=False,
+        auto_relay=True,
         max_relay_rounds=2,
         pinned=True,
         created_at=ts,

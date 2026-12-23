@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import http.server
 import importlib.util
 import json
 import mimetypes
@@ -12,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -21,7 +23,9 @@ try:
     import tomllib
 except ImportError:  # pragma: no cover
     tomllib = None  # type: ignore[assignment]
-from typing import Callable
+from typing import Any, Callable
+from urllib.parse import parse_qs, urlparse
+import uuid
 
 from .models import DEEPSEEK_MODELS, ENGINE_META, AppSettings, Employee, EngineConfig
 
@@ -39,6 +43,7 @@ EFFORT_LABELS: dict[str, str] = {
     "xhigh": "超高 (xhigh)",
     "max": "极限 (max)",
     "ultra": "极致 (ultra)",
+    "persistent": "持续 (persistent)",
     "standard": "标准对话",
     "reasoner": "深度思考",
 }
@@ -60,12 +65,18 @@ class LocalEngineProfile:
     efforts: list[str] = field(default_factory=list)
     model_efforts: dict[str, list[str]] = field(default_factory=dict)
     config_source: str = ""
+    default_service_tier: str = ""
+    model_fast_support: dict[str, bool] = field(default_factory=dict)
 
     def efforts_for_model(self, model: str) -> list[str]:
         m = (model or "").strip() or self.default_model
         if m and m in self.model_efforts:
             return list(self.model_efforts[m])
         return list(self.efforts)
+
+    def supports_fast(self, model: str) -> bool | None:
+        """A missing catalog entry leaves support unknown, especially with a custom CLI."""
+        return self.model_fast_support.get(model or self.default_model)
 
 
 @dataclass
@@ -90,6 +101,335 @@ class ExecutionResult:
     error: str = ""
     stopped: bool = False
     simulated: bool = False
+
+
+class WorkdirUnavailableError(RuntimeError):
+    """Raised when the bound project working directory does not exist or is inaccessible."""
+
+
+def _validate_workdir(cwd: str) -> str:
+    """Validate that `cwd` is an existing directory; never silently fall back to `os.getcwd()`."""
+    path = (cwd or "").strip()
+    if not path or not os.path.isdir(path):
+        shown = path or "（未设置）"
+        raise WorkdirUnavailableError(f"当前项目工作目录不存在或暂不可访问：{shown}。请重新选择工作目录后再继续。")
+    return path
+
+
+def _has_winpty() -> bool:
+    try:
+        return importlib.util.find_spec("winpty") is not None
+    except Exception:
+        return False
+
+
+@dataclass
+class InteractionRequest:
+    """Interactive mid-turn user approval or clarifying-question request emitted by an engine."""
+
+    request_id: str
+    kind: str  # "approval" | "question"
+    employee_name: str
+    engine: str
+    title: str
+    tool_name: str = ""
+    summary: str = ""
+    detail: str = ""
+    options: list[dict[str, Any]] = field(default_factory=list)
+    questions: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class InteractionResponse:
+    """User decision returned to a blocked engine handler."""
+
+    cancelled: bool = False
+    option_id: str = ""
+    kind: str = ""  # "allow" | "allow_session" | "deny" | "cancel"
+    label: str = ""
+    answers: dict[str, list[str]] = field(default_factory=dict)
+    by_question: dict[str, str] = field(default_factory=dict)
+
+
+def _ask_interaction(
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None,
+    req: InteractionRequest,
+    waiting_counter: list[int],
+    last_activity: list[float],
+) -> InteractionResponse:
+    if on_interaction is None:
+        return InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="拒绝")
+    waiting_counter[0] += 1
+    last_activity[0] = time.monotonic()
+    try:
+        resp = on_interaction(req)
+        return resp if isinstance(resp, InteractionResponse) else InteractionResponse(cancelled=True, option_id="deny", kind="deny")
+    except Exception:
+        return InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="拒绝")
+    finally:
+        waiting_counter[0] = max(0, waiting_counter[0] - 1)
+        last_activity[0] = time.monotonic()
+
+
+def format_tool_step(tool_name: str, tool_input: object = None, fallback_title: str = "") -> tuple[str, str]:
+    """Format an engine tool invocation into a clean `(compact_title, expandable_detail)` pair."""
+    name = (tool_name or "tool").strip()
+    low = name.lower()
+    inp = tool_input if isinstance(tool_input, dict) else {}
+
+    def _first_str(*keys: str) -> str:
+        for k in keys:
+            v = inp.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return ""
+
+    cmd = _first_str("command", "CommandLine", "cmd", "script")
+    fpath = _first_str(
+        "file_path", "filePath", "Path", "TargetFile", "AbsolutePath",
+        "path", "DirectoryPath", "SearchPath", "notebook_path", "target_file",
+    )
+    pattern = _first_str("pattern", "Pattern", "glob", "regex")
+    query = _first_str("query", "Query", "search_query", "q")
+    url = _first_str("url", "Url", "uri")
+    desc = _first_str("description", "toolSummary", "summary", "title")
+
+    def _short_path(p: str) -> str:
+        s = p.replace("\\", "/").rstrip("/")
+        parts = [x for x in s.split("/") if x]
+        if len(parts) >= 2:
+            short = f"{parts[-2]}/{parts[-1]}"
+        else:
+            short = parts[-1] if parts else p
+        return short[:64] + ("…" if len(short) > 64 else "")
+
+    def _compact_detail(raw_obj: object) -> str:
+        if isinstance(raw_obj, str):
+            return raw_obj.strip()[:2000]
+        if isinstance(raw_obj, dict) and raw_obj:
+            try:
+                return json.dumps(raw_obj, ensure_ascii=False, indent=2)[:2000]
+            except Exception:
+                return str(raw_obj)[:2000]
+        return ""
+
+    if low in ("read", "read_file", "view_file", "view_file_outline", "view_code_item", "notebookread"):
+        target = _short_path(fpath) if fpath else (desc or name)
+        detail_lines = [fpath] if fpath else []
+        off = inp.get("offset") or inp.get("StartLine")
+        lim = inp.get("limit") or inp.get("EndLine")
+        if off is not None or lim is not None:
+            detail_lines.append(f"行范围: {off or 1} ~ {lim or ''}".strip())
+        return f"读取  {target}", "\n".join(detail_lines)
+
+    if low in ("edit", "multiedit", "edit_file", "replace_file_content", "multi_replace_file_content", "notebookedit", "apply_patch"):
+        target = _short_path(fpath) if fpath else (desc or name)
+        return f"编辑  {target}", fpath or _compact_detail(tool_input)
+
+    if low in ("write", "write_file", "write_to_file"):
+        target = _short_path(fpath) if fpath else (desc or name)
+        return f"写入  {target}", fpath or _compact_detail(tool_input)
+
+    if low in ("bash", "run_command", "shell", "powershell", "commandexecution", "command_execution", "terminal"):
+        one = (cmd.splitlines()[0] if cmd else (desc or name)).strip()
+        if len(one) > 66:
+            one = one[:65] + "…"
+        return f"命令  {one}", cmd or _compact_detail(tool_input)
+
+    if low in ("glob", "find_by_name", "list_dir", "ls"):
+        tgt = pattern or (_short_path(fpath) if fpath else (desc or name))
+        det = "\n".join(x for x in (fpath, pattern) if x)
+        verb = "浏览" if low in ("list_dir", "ls") else "查找"
+        return f"{verb}  {tgt[:64]}", det
+
+    if low in ("grep", "grep_search", "ripgrep", "search"):
+        tgt = pattern or query or (_short_path(fpath) if fpath else name)
+        det = "\n".join(x for x in (f"模式: {pattern}" if pattern else "", f"路径: {fpath}" if fpath else "") if x)
+        return f"检索  {tgt[:64]}", det or _compact_detail(tool_input)
+
+    if low in ("websearch", "web_search", "search_web", "web_search_call"):
+        tgt = query or desc or name
+        return f"搜索  {tgt[:64]}", query or _compact_detail(tool_input)
+
+    if low in ("webfetch", "read_url_content", "fetch"):
+        tgt = url or desc or name
+        return f"抓取  {tgt[:64]}", url or _compact_detail(tool_input)
+
+    if low in ("agent", "task", "invoke_subagent"):
+        tgt = desc or _first_str("prompt", "Role") or name
+        if len(tgt) > 60:
+            tgt = tgt[:59] + "…"
+        return f"子代理  {tgt}", _first_str("prompt") or _compact_detail(tool_input)
+
+    if low in ("askuserquestion", "ask_question", "ask_user_question", "request_user_input"):
+        qs = inp.get("questions") if isinstance(inp.get("questions"), list) else []
+        first_q = ""
+        if qs and isinstance(qs[0], dict):
+            first_q = str(qs[0].get("question") or qs[0].get("header") or "").strip()
+        tgt = (first_q or desc or "等待用户确认")[:56]
+        return f"询问用户  {tgt}", _compact_detail(tool_input)
+
+    if cmd:
+        one = cmd.splitlines()[0].strip()
+        return f"命令  {one[:66]}", cmd
+    if fpath:
+        return f"{name}  {_short_path(fpath)}", fpath
+    if query or pattern:
+        val = query or pattern
+        return f"{name}  {val[:60]}", val
+    if url:
+        return f"{name}  {url[:60]}", url
+    if fallback_title and fallback_title.strip() and fallback_title.strip() != name:
+        return f"{name}  {fallback_title.strip()[:60]}", _compact_detail(tool_input)
+    if desc:
+        return f"{name}  {desc[:60]}", _compact_detail(tool_input)
+    if isinstance(tool_input, str) and tool_input.strip():
+        one = tool_input.strip().splitlines()[0]
+        return f"{name}  {one[:60]}", tool_input.strip()[:2000]
+    return name, _compact_detail(tool_input)
+
+
+def apply_timeline_event(timeline: list[dict[str, Any]], ev: dict[str, Any]) -> bool:
+    """Apply one incremental chronological timeline event to `ChatMessage.timeline` in place.
+
+    Segment schemas stored in `timeline`:
+      - `{"kind": "thinking", "id": str, "text": str, "done": bool}`
+      - `{"kind": "tool", "id": str, "name": str, "title": str, "detail": str, "status": str, "output": str}`
+      - `{"kind": "text", "id": str, "text": str}`
+    """
+    if not isinstance(ev, dict):
+        return False
+    op = str(ev.get("op") or "").strip()
+    if not op:
+        return False
+
+    if op == "thinking_delta":
+        delta = str(ev.get("delta") or "")
+        if not delta:
+            return False
+        seg_id = str(ev.get("id") or "")
+        # Merge into matching thinking segment or trailing open thinking segment
+        target: dict[str, Any] | None = None
+        if seg_id:
+            for seg in reversed(timeline):
+                if seg.get("kind") == "thinking" and seg.get("id") == seg_id:
+                    target = seg
+                    break
+        if target is None and timeline and timeline[-1].get("kind") == "thinking" and not timeline[-1].get("done"):
+            if not seg_id or not timeline[-1].get("id"):
+                target = timeline[-1]
+        if target is not None:
+            target["text"] = str(target.get("text") or "") + delta
+            if seg_id and not target.get("id"):
+                target["id"] = seg_id
+            return True
+        timeline.append({"kind": "thinking", "id": seg_id or f"th_{len(timeline)}", "text": delta, "done": False})
+        return True
+
+    if op == "thinking_done":
+        seg_id = str(ev.get("id") or "")
+        changed = False
+        for seg in reversed(timeline):
+            if seg.get("kind") == "thinking":
+                if not seg_id or seg.get("id") == seg_id:
+                    if not seg.get("done"):
+                        seg["done"] = True
+                        changed = True
+                    if seg_id:
+                        break
+        return changed
+
+    if op == "tool_start":
+        # Close any open thinking block before starting a tool step
+        if timeline and timeline[-1].get("kind") == "thinking" and not timeline[-1].get("done"):
+            timeline[-1]["done"] = True
+        tid = str(ev.get("id") or f"tool_{len(timeline)}")
+        title = str(ev.get("title") or ev.get("name") or "执行步骤").strip()
+        name = str(ev.get("name") or "").strip()
+        detail = str(ev.get("detail") or "").strip()
+        status = str(ev.get("status") or "running").strip()
+        for seg in reversed(timeline):
+            if seg.get("kind") == "tool" and seg.get("id") == tid:
+                if title and (len(title) > len(str(seg.get("title") or "")) or seg.get("title") == seg.get("name")):
+                    seg["title"] = title
+                if detail and not seg.get("detail"):
+                    seg["detail"] = detail
+                if name and not seg.get("name"):
+                    seg["name"] = name
+                return True
+        timeline.append({
+            "kind": "tool",
+            "id": tid,
+            "name": name,
+            "title": title,
+            "detail": detail,
+            "status": status,
+            "output": "",
+        })
+        return True
+
+    if op == "tool_update":
+        tid = str(ev.get("id") or "")
+        target = None
+        if tid:
+            for seg in reversed(timeline):
+                if seg.get("kind") == "tool" and seg.get("id") == tid:
+                    target = seg
+                    break
+        if target is None:
+            for seg in reversed(timeline):
+                if seg.get("kind") == "tool" and seg.get("status") == "running":
+                    target = seg
+                    break
+        if target is None:
+            if not ev.get("title"):
+                return False
+            target = {
+                "kind": "tool",
+                "id": tid or f"tool_{len(timeline)}",
+                "name": str(ev.get("name") or ""),
+                "title": str(ev.get("title") or "执行步骤"),
+                "detail": str(ev.get("detail") or ""),
+                "status": str(ev.get("status") or "done"),
+                "output": str(ev.get("output") or ""),
+            }
+            timeline.append(target)
+            return True
+        if ev.get("title"):
+            target["title"] = str(ev["title"])
+        if ev.get("detail"):
+            target["detail"] = str(ev["detail"])
+        if ev.get("status"):
+            target["status"] = str(ev["status"])
+        if ev.get("output"):
+            out_s = str(ev["output"]).strip()
+            if out_s:
+                target["output"] = out_s[:1600]
+        return True
+
+    if op == "text_delta":
+        delta = str(ev.get("delta") or "")
+        if not delta:
+            return False
+        # Close any open thinking block when assistant text starts arriving
+        if timeline and timeline[-1].get("kind") == "thinking" and not timeline[-1].get("done"):
+            timeline[-1]["done"] = True
+        seg_id = str(ev.get("id") or "")
+        if timeline and timeline[-1].get("kind") == "text":
+            prev_id = str(timeline[-1].get("id") or "")
+            if not seg_id or not prev_id or prev_id == seg_id:
+                timeline[-1]["text"] = str(timeline[-1].get("text") or "") + delta
+                return True
+            # Two consecutive text segments with different IDs: merge with paragraph break to keep clean flow
+            prev_txt = str(timeline[-1].get("text") or "")
+            sep = "\n\n" if (prev_txt and not prev_txt.endswith("\n") and not delta.startswith("\n")) else ""
+            timeline[-1]["text"] = prev_txt + sep + delta
+            timeline[-1]["id"] = seg_id
+            return True
+        timeline.append({"kind": "text", "id": seg_id or f"txt_{len(timeline)}", "text": delta})
+        return True
+
+    return False
 
 
 class LiveTurnHandle:
@@ -193,7 +533,7 @@ class CancelToken:
                     stderr=subprocess.DEVNULL,
                     creationflags=CREATE_NO_WINDOW,
                     timeout=3,
-                    check=False,
+                    check=True,
                 )
             else:
                 proc.terminate()
@@ -237,6 +577,7 @@ def _detect_codex_profile() -> LocalEngineProfile:
     codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
     default_model = ""
     default_effort = ""
+    default_service_tier = ""
     sources: list[str] = []
 
     cfg_path = codex_home / "config.toml"
@@ -250,6 +591,8 @@ def _detect_codex_profile() -> LocalEngineProfile:
                     default_model = parsed["model"].strip()
                 if isinstance(parsed.get("model_reasoning_effort"), str):
                     default_effort = parsed["model_reasoning_effort"].strip()
+                if isinstance(parsed.get("service_tier"), str):
+                    default_service_tier = parsed["service_tier"].strip()
         except Exception:
             try:
                 txt = cfg_path.read_text(encoding="utf-8", errors="replace")
@@ -264,6 +607,7 @@ def _detect_codex_profile() -> LocalEngineProfile:
 
     models: list[str] = []
     model_efforts: dict[str, list[str]] = {}
+    fast_support: dict[str, bool] = {}
     all_efforts: list[str] = []
 
     for fname in ("models_cache.json", "model_catalog.json"):
@@ -281,6 +625,13 @@ def _detect_codex_profile() -> LocalEngineProfile:
                 continue
             if slug not in models:
                 models.append(slug)
+            tiers = item.get("service_tiers")
+            speeds = item.get("additional_speed_tiers")
+            if slug not in fast_support and (isinstance(tiers, list) or isinstance(speeds, list)):
+                available = list(speeds) if isinstance(speeds, list) else []
+                if isinstance(tiers, list):
+                    available.extend(t.get("id") if isinstance(t, dict) else t for t in tiers)
+                fast_support[slug] = "priority" in available or "fast" in available
             levels_raw = item.get("supported_reasoning_levels") or []
             levels: list[str] = []
             for lv in levels_raw:
@@ -306,6 +657,8 @@ def _detect_codex_profile() -> LocalEngineProfile:
         models=models,
         efforts=efforts,
         model_efforts=model_efforts,
+        default_service_tier=default_service_tier,
+        model_fast_support=fast_support,
         config_source=" · ".join(sources[:2]),
     )
 
@@ -1143,16 +1496,29 @@ def detect_engine(
     if exe:
         ver = probe_version(exe) if (probe and engine != "claude") else ""
         prefix = f"[{src}] " if src == "Codex App" else ""
+        eff_backend = "cli"
+        note_str = f"{prefix}{ver}".strip() if ver else f"{src or 'CLI'} 已就绪"
+        if engine == "claude":
+            want_int = (cfg.backend or "interactive") != "cli"
+            if want_int and _has_winpty():
+                eff_backend = "interactive"
+                note_str = "交互模式已就绪 (ConPTY + Hooks)"
+            elif want_int:
+                eff_backend = "cli"
+                note_str = "未检测到 pywinpty，自动使用流式 JSON 模式"
+            else:
+                eff_backend = "cli"
+                note_str = "流式 JSON 模式已就绪"
         return DetectionResult(
             engine=engine,
             available=True,
             path=exe,
-            version=f"{prefix}{ver}".strip() if ver else ("Codex App 内置 CLI" if src == "Codex App" else "CLI 已就绪"),
-            backend="cli",
+            version=f"{prefix}{ver}".strip() if ver else ("Codex App 内置 CLI" if src == "Codex App" else ("交互模式" if eff_backend == "interactive" else "CLI 已就绪")),
+            backend=eff_backend,
             app_detected=(src == "Codex App"),
             app_path=exe if src == "Codex App" else "",
-            source_label=src or "CLI",
-            note=(f"{prefix}{ver}".strip() if ver else f"{src or 'CLI'} 已就绪"),
+            source_label=src or ("交互模式" if eff_backend == "interactive" else "CLI"),
+            note=note_str,
             profile=profile,
         )
 
@@ -1223,6 +1589,7 @@ def _run_subprocess_stream(
     extra_env: dict[str, str | None] | None = None,
     is_tool_active: Callable[[], bool] | None = None,
     tool_idle_limit: int = 0,
+    is_waiting_interaction: Callable[[], bool] | None = None,
 ) -> tuple[int, str, bool]:
     env = os.environ.copy()
     if extra_env:
@@ -1233,7 +1600,7 @@ def _run_subprocess_stream(
                 env[k] = v
     env["PYTHONIOENCODING"] = "utf-8"
     env["NO_COLOR"] = "1"
-    work_path = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
+    work_path = _validate_workdir(cwd)
 
     proc = subprocess.Popen(
         cmd,
@@ -1274,6 +1641,9 @@ def _run_subprocess_stream(
         while not stop_watch.wait(1.0):
             if cancel_token.cancelled:
                 return
+            if is_waiting_interaction is not None and is_waiting_interaction():
+                last_activity[0] = time.monotonic()
+                continue
             eff_limit = idle_limit
             if is_tool_active is not None and is_tool_active() and tool_idle_limit > eff_limit:
                 eff_limit = tool_idle_limit
@@ -1403,10 +1773,12 @@ def _run_bidirectional_stream(
     extra_env: dict[str, str] | None = None,
     is_tool_active: Callable[[], bool] | None = None,
     tool_idle_limit: int = 0,
+    is_waiting_interaction: Callable[[], bool] | None = None,
     live_handle: LiveTurnHandle | None = None,
     steer_formatter: Callable[[str, list[str]], str] | None = None,
     on_steer_sent: Callable[[str], None] | None = None,
     mode_label: str = "live",
+    pre_initial_lines: list[str] | None = None,
 ) -> tuple[int, str, bool]:
     """Run a bidirectional NDJSON CLI process keeping stdin open for live mid-turn steering."""
     env = os.environ.copy()
@@ -1414,7 +1786,7 @@ def _run_bidirectional_stream(
         env.update(extra_env)
     env["PYTHONIOENCODING"] = "utf-8"
     env["NO_COLOR"] = "1"
-    work_path = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
+    work_path = _validate_workdir(cwd)
 
     proc = subprocess.Popen(
         cmd,
@@ -1470,6 +1842,9 @@ def _run_bidirectional_stream(
         while not stop_watch.wait(1.0):
             if cancel_token.cancelled:
                 return
+            if is_waiting_interaction is not None and is_waiting_interaction():
+                last_activity[0] = time.monotonic()
+                continue
             eff_limit = idle_limit
             if is_tool_active is not None and is_tool_active() and tool_idle_limit > eff_limit:
                 eff_limit = tool_idle_limit
@@ -1483,6 +1858,9 @@ def _run_bidirectional_stream(
     watch_thread.start()
 
     try:
+        for pre_ln in (pre_initial_lines or []):
+            if pre_ln:
+                ctrl.write_line(pre_ln, is_steer=False)
         if initial_line:
             ctrl.write_line(initial_line, is_steer=False)
 
@@ -1544,8 +1922,10 @@ def _run_deepseek(
     *,
     extra_env: dict[str, str] | None = None,
     fallback_prompt: str = "",
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
 ) -> ExecutionResult:
-    """Run DeepSeek Harness CLI (`dsh --profile headless --json`) with local credentials, streaming, and session resume."""
+    """Run DeepSeek Harness CLI (`dsh --profile headless --json`) with local credentials, streaming, session resume, and interactive question/approval modal bridge."""
     def_provider, def_model, def_effort, _src = _read_dsh_desktop_model_defaults()
 
     raw_model = (employee.model or cfg.default_model or "").strip()
@@ -1568,7 +1948,146 @@ def _run_deepseek(
         "default": "workspace-write",
     }.get(perm, "workspace-write")
 
-    # Overlay patch re-enables local Harness credentials store and applies selected model/effort
+    # Optional local HTTP bridge so DeepSeek Harness `ask_user_question` & approval prompts
+    # pop up natively on both desktop and mobile clients via Cordis `--patch`!
+    hook_srv: http.server.ThreadingHTTPServer | None = None
+    hook_thread: threading.Thread | None = None
+    hook_url = ""
+    hook_token = uuid.uuid4().hex
+    waiting_interaction = [0]
+    last_activity = [time.monotonic()]
+    bridge_plugin_path = Path(__file__).resolve().parent / "dsh_bridge.mjs"
+    use_dsh_bridge = bool(on_interaction is not None and bridge_plugin_path.is_file())
+
+    def _emit_tl_top(ev_obj: dict[str, Any]) -> None:
+        if on_timeline is not None:
+            on_timeline(ev_obj)
+
+    if use_dsh_bridge:
+        class _DshBridgeHandler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self) -> None:  # noqa: N802
+                if (self.headers.get("X-Bridge-Token") or "").strip() != hook_token:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+                try:
+                    payload = json.loads(raw_body)
+                except Exception:
+                    payload = {}
+                raw_qs = payload.get("questions") if isinstance(payload, dict) else None
+                if not isinstance(raw_qs, list) or not raw_qs:
+                    resp_bytes = json.dumps({"cancelled": True}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(resp_bytes)))
+                    self.end_headers()
+                    self.wfile.write(resp_bytes)
+                    return
+
+                first_q = raw_qs[0] if isinstance(raw_qs[0], dict) else {}
+                intent = first_q.get("intent") if isinstance(first_q.get("intent"), dict) else {}
+                resp_obj: dict[str, Any]
+                if len(raw_qs) == 1 and str(intent.get("kind") or "").lower() == "approval":
+                    q_id = str(first_q.get("id") or "approval")
+                    q_opts = first_q.get("options") if isinstance(first_q.get("options"), list) else []
+                    approve_lbl = str(intent.get("approveLabel") or "").strip()
+                    deny_lbl = str(intent.get("denyLabel") or "").strip()
+                    dlg_opts: list[dict[str, str]] = []
+                    for o in q_opts:
+                        if not isinstance(o, dict) or not str(o.get("label") or "").strip():
+                            continue
+                        olbl = str(o["label"]).strip()
+                        low_o = olbl.lower()
+                        if (deny_lbl and olbl == deny_lbl) or any(k in low_o for k in ("deny", "reject", "拒绝", "取消")):
+                            okind = "deny"
+                        elif any(k in low_o for k in ("session", "always", "会话", "始终")):
+                            okind = "allow_session"
+                        elif (approve_lbl and olbl == approve_lbl) or any(k in low_o for k in ("allow", "approve", "允许", "同意")):
+                            okind = "allow"
+                        else:
+                            okind = "allow"
+                        dlg_opts.append({
+                            "id": olbl,
+                            "label": olbl,
+                            "kind": okind,
+                            "description": str(o.get("description") or "").strip(),
+                        })
+                    req = InteractionRequest(
+                        request_id=f"dsh_appr_{uuid.uuid4().hex[:8]}",
+                        kind="approval",
+                        employee_name=employee.name,
+                        engine="deepseek",
+                        title=str(first_q.get("header") or "请求执行权限").strip(),
+                        tool_name="DeepSeek",
+                        summary=str(first_q.get("question") or "DeepSeek 请求执行权限").strip(),
+                        detail=str(first_q.get("detail") or "").strip(),
+                        options=dlg_opts,
+                    )
+                    ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                    if ans.cancelled or not ans.label:
+                        resp_obj = {"cancelled": True}
+                    else:
+                        resp_obj = {"answers": [{"id": q_id, "selected": [ans.label]}]}
+                else:
+                    qs_norm = _normalize_ask_user_questions(raw_qs)
+                    req = InteractionRequest(
+                        request_id=f"dsh_q_{uuid.uuid4().hex[:8]}",
+                        kind="question",
+                        employee_name=employee.name,
+                        engine="deepseek",
+                        title="需要你的回答",
+                        tool_name="ask_user_question",
+                        questions=qs_norm,
+                    )
+                    ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                    if ans.cancelled or not ans.answers:
+                        resp_obj = {"cancelled": True}
+                    else:
+                        out_answers: list[dict[str, Any]] = []
+                        for idx_q, q in enumerate(qs_norm):
+                            q_id = str(q.get("id") or f"q_{idx_q}")
+                            known_labels = {
+                                str(o.get("label") or "").strip()
+                                for o in (q.get("options") or [])
+                                if isinstance(o, dict) and str(o.get("label") or "").strip()
+                            }
+                            vals = [str(v).strip() for v in (ans.answers.get(q_id) or []) if str(v).strip()]
+                            selected = [v for v in vals if v in known_labels]
+                            custom_parts = [v for v in vals if v not in known_labels]
+                            item_out: dict[str, Any] = {"id": q_id, "selected": selected}
+                            if custom_parts:
+                                item_out["custom"] = ", ".join(custom_parts)
+                            out_answers.append(item_out)
+                        ans_preview = "\n".join(f"• {k}: {v}" for k, v in ans.by_question.items() if v)
+                        if ans_preview:
+                            _emit_tl_top({"op": "tool_update", "id": "", "status": "done", "output": ans_preview})
+                        resp_obj = {"answers": out_answers}
+
+                resp_bytes = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(resp_bytes)))
+                self.end_headers()
+                self.wfile.write(resp_bytes)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        try:
+            hook_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DshBridgeHandler)
+            hook_srv.daemon_threads = True
+            hook_port = hook_srv.server_address[1]
+            hook_url = f"http://127.0.0.1:{hook_port}/hook"
+            hook_thread = threading.Thread(target=hook_srv.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True)
+            hook_thread.start()
+        except Exception:
+            hook_srv = None
+            use_dsh_bridge = False
+
+    # Overlay patch re-enables local Harness credentials store, applies selected model/effort,
+    # and mounts `tool-ask-user` + our local question bridge when interactive modals are enabled.
     patch_lines = [
         "- id: credentials",
         "  disabled: false",
@@ -1579,6 +2098,17 @@ def _run_deepseek(
     ]
     if effort:
         patch_lines.append(f"    reasoningEffort: {json.dumps(effort)}")
+    if use_dsh_bridge and hook_url:
+        patch_lines.extend([
+            "- insert:",
+            "    - id: tool-ask-user",
+            "      name: '@deepseek-ai/dsh-tool-ask-user'",
+            "    - id: aiteam-question-bridge",
+            f"      name: {json.dumps(bridge_plugin_path.as_uri())}",
+            "      config:",
+            f"        hookUrl: {json.dumps(hook_url)}",
+            f"        hookToken: {json.dumps(hook_token)}",
+        ])
     patch_yaml = "\n".join(patch_lines) + "\n"
 
     patch_path = ""
@@ -1587,6 +2117,12 @@ def _run_deepseek(
             tf.write(patch_yaml)
             patch_path = tf.name
     except OSError as exc:
+        if hook_srv is not None:
+            try:
+                hook_srv.shutdown()
+                hook_srv.server_close()
+            except Exception:
+                pass
         return ExecutionResult(text="", error=f"创建 DeepSeek Harness 临时配置失败：{exc}")
 
     # Build clean subprocess env: strip SOCKS proxy vars that dsh warns about unless HTTP proxy is explicitly set
@@ -1606,11 +2142,12 @@ def _run_deepseek(
     extra_cli_args = _split_extra_args(cfg.extra_args) + _split_extra_args(employee.extra_args)
 
     def _exec_once(cur_prompt: str, cur_session: str) -> ExecutionResult:
+        dsh_approval = "ask" if (use_dsh_bridge and perm != "full_auto") else "never"
         dsh_args = [
             "--profile", "headless",
             "--patch", patch_path,
             "--permission-mode", dsh_perm,
-            "--approval-policy", "never",
+            "--approval-policy", dsh_approval,
             "--json",
         ]
         if cur_session:
@@ -1641,6 +2178,12 @@ def _run_deepseek(
         active_tools: set[str] = set()
         total_tokens = 0
         cache_read_tokens = 0
+        th_seq = [0]
+        txt_seq = [0]
+
+        def _emit_tl(ev_obj: dict[str, Any]) -> None:
+            if on_timeline is not None:
+                on_timeline(ev_obj)
 
         def _handle_line(line: str) -> None:
             nonlocal found_session, final_text, error_msg, total_tokens, cache_read_tokens
@@ -1662,26 +2205,39 @@ def _run_deepseek(
             if ev_type == "thinking":
                 t_txt = ev.get("text")
                 if isinstance(t_txt, str) and t_txt.strip():
+                    th_seq[0] += 1
+                    tid = f"dsh_th_{th_seq[0]}"
+                    _emit_tl({"op": "thinking_delta", "id": tid, "delta": t_txt})
+                    _emit_tl({"op": "thinking_done", "id": tid})
                     on_tool(f"DeepSeek 深度思考（{len(t_txt.strip())} 字）")
             elif ev_type == "tool_call":
-                cid = str(ev.get("callId") or "")
-                if cid:
-                    active_tools.add(cid)
-                on_tool(_format_dsh_tool_call(str(ev.get("tool") or ""), ev.get("input")))
+                cid = str(ev.get("callId") or f"dsh_t_{len(active_tools) + 1}")
+                active_tools.add(cid)
+                tname = str(ev.get("tool") or "tool")
+                title, detail = format_tool_step(tname, ev.get("input"))
+                _emit_tl({"op": "tool_start", "id": cid, "name": tname, "title": title, "detail": detail})
+                on_tool(_format_dsh_tool_call(tname, ev.get("input")))
             elif ev_type == "tool_result":
                 cid = str(ev.get("callId") or "")
                 active_tools.discard(cid)
                 if ev.get("status") == "error":
                     err_obj = ev.get("error")
                     err_s = err_obj.get("message", "") if isinstance(err_obj, dict) else str(err_obj or "")
+                    _emit_tl({"op": "tool_update", "id": cid, "status": "error", "output": err_s[:1000]})
                     if err_s:
                         on_tool(f"工具返回异常: {err_s[:52]}")
+                else:
+                    out_obj = ev.get("output") or ev.get("result")
+                    out_s = _extract_generic_text(out_obj) if out_obj is not None else ""
+                    _emit_tl({"op": "tool_update", "id": cid, "status": "done", "output": out_s[:1000]})
             elif ev_type == "text":
                 chunk = ev.get("text")
                 if isinstance(chunk, str) and chunk:
                     sep = "\n\n" if (streamed_parts and not streamed_parts[-1].endswith("\n") and not chunk.startswith("\n")) else ""
                     piece = sep + chunk
                     streamed_parts.append(piece)
+                    txt_seq[0] += 1
+                    _emit_tl({"op": "text_delta", "id": f"dsh_txt_{txt_seq[0]}", "delta": chunk})
                     on_delta(piece)
             elif ev_type == "status":
                 phase = ev.get("phase")
@@ -1705,6 +2261,7 @@ def _run_deepseek(
                 if isinstance(f_txt, str) and f_txt.strip():
                     final_text = f_txt.strip()
                     if not streamed_parts:
+                        _emit_tl({"op": "text_delta", "id": "dsh_final", "delta": final_text})
                         on_delta(final_text)
                 rsn = ev.get("reason")
                 if isinstance(rsn, dict) and rsn.get("kind") == "error" and isinstance(rsn.get("error"), dict):
@@ -1726,6 +2283,7 @@ def _run_deepseek(
             extra_env=eff_env,
             is_tool_active=lambda: bool(active_tools),
             tool_idle_limit=tool_grace,
+            is_waiting_interaction=lambda: waiting_interaction[0] > 0,
         )
 
         elapsed = f"{time.monotonic() - started_at:.1f}s"
@@ -1775,11 +2333,909 @@ def _run_deepseek(
             res = _exec_once(fallback_prompt or prompt, "")
         return res
     finally:
+        if hook_srv is not None:
+            try:
+                hook_srv.shutdown()
+                hook_srv.server_close()
+            except Exception:
+                pass
         if patch_path:
             try:
                 os.unlink(patch_path)
             except OSError:
                 pass
+
+
+_ANSI_STRIP_RE = re.compile(
+    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[@-Z\\-_]"
+)
+
+
+def _normalize_ask_user_questions(raw_questions: object) -> list[dict[str, Any]]:
+    """Normalize Claude `AskUserQuestion` / Codex `requestUserInput` question lists for `UserQuestionDialog`."""
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw_questions, list):
+        return out
+    for idx, q in enumerate(raw_questions):
+        if not isinstance(q, dict):
+            continue
+        q_text = str(q.get("question") or q.get("prompt") or q.get("title") or "").strip()
+        header = str(q.get("header") or "").strip()
+        if not q_text and not header:
+            continue
+        opts_out: list[dict[str, str]] = []
+        raw_opts = q.get("options")
+        if isinstance(raw_opts, list):
+            for o in raw_opts:
+                if isinstance(o, dict) and str(o.get("label") or "").strip():
+                    opts_out.append({
+                        "label": str(o["label"]).strip(),
+                        "description": str(o.get("description") or "").strip(),
+                    })
+                elif isinstance(o, str) and o.strip():
+                    opts_out.append({"label": o.strip(), "description": ""})
+        out.append({
+            "id": str(q.get("id") or f"q_{idx}"),
+            "header": header,
+            "question": q_text or header,
+            "options": opts_out,
+            "multi_select": bool(q.get("multiSelect") or q.get("multi_select")),
+            "allow_other": bool(q.get("isOther", True)) if "isOther" in q else True,
+            "is_secret": bool(q.get("isSecret") or q.get("is_secret")),
+        })
+    return out
+
+
+def _find_claude_transcript(work_path: str, sid: str) -> Path | None:
+    if not sid:
+        return None
+    claude_home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude"))
+    proj_root = claude_home / "projects"
+    if not proj_root.is_dir():
+        return None
+    try:
+        encoded = re.sub(r"[^A-Za-z0-9]", "-", str(Path(work_path).resolve()))
+        cand = proj_root / encoded / f"{sid}.jsonl"
+        if cand.is_file():
+            return cand
+    except OSError:
+        pass
+    try:
+        fname = f"{sid}.jsonl"
+        for sub in proj_root.iterdir():
+            if sub.is_dir():
+                c = sub / fname
+                if c.is_file():
+                    return c
+    except OSError:
+        pass
+    return None
+
+
+def _build_claude_approval_req(
+    employee: Employee,
+    tool_name: str,
+    tool_input: object,
+    suggestions: object = None,
+) -> InteractionRequest:
+    title_step, detail = format_tool_step(tool_name, tool_input)
+    opts: list[dict[str, Any]] = [
+        {"id": "allow", "label": "允许本次", "kind": "allow", "description": "仅批准这一次工具执行"},
+    ]
+    if suggestions or tool_name:
+        opts.append({
+            "id": "allow_session",
+            "label": "本会话允许",
+            "kind": "allow_session",
+            "description": "批准本次并在当前会话中记住权限建议",
+        })
+    opts.append({"id": "deny", "label": "拒绝", "kind": "deny", "description": "拒绝执行并告知 Claude"})
+    return InteractionRequest(
+        request_id=f"claude_perm_{uuid.uuid4().hex[:8]}",
+        kind="approval",
+        employee_name=employee.name,
+        engine="claude",
+        title="请求执行权限",
+        tool_name=tool_name or "tool",
+        summary=title_step,
+        detail=detail,
+        options=opts,
+    )
+
+
+def _run_claude_interactive(
+    exe: str,
+    employee: Employee,
+    cfg: EngineConfig,
+    prompt: str,
+    cwd: str,
+    extra_dirs: list[str],
+    session_id: str,
+    use_resume: bool,
+    timeout: int,
+    cancel_token: CancelToken,
+    on_delta: Callable[[str], None],
+    on_tool: Callable[[str], None],
+    extra_env: dict[str, str] | None = None,
+    fallback_prompt: str = "",
+    live_handle: LiveTurnHandle | None = None,
+    on_turn_split: Callable[[str, str, str], None] | None = None,
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
+) -> ExecutionResult:
+    """Run Claude Code in genuine interactive mode (ConPTY + official loopback HTTP hooks + JSONL tailer).
+
+    Interactive mode uses Claude Code's native `cli` entrypoint (higher quota allowance than `-p`)
+    while delivering real-time chronological thinking/tool/text output and interactive approval/question modals.
+    """
+    import winpty  # type: ignore
+
+    work_path = _validate_workdir(cwd)
+    perm = (employee.permission_mode or cfg.permission_mode or "default").strip()
+    model = (employee.model or cfg.default_model).strip()
+    effort = (employee.reasoning_effort or "").strip()
+
+    resuming = bool(use_resume and session_id)
+    active_sid = session_id if resuming else str(uuid.uuid4())
+
+    state_lock = threading.Lock()
+    last_activity = [time.monotonic()]
+    waiting_interaction = [0]
+    started_at = [time.monotonic()]
+    stop_ev = threading.Event()
+    turn_ended = [False]
+    timed_out = [False]
+    trust_denied = [False]
+    active_tools: set[str] = set()
+    had_tool = [False]
+    collected: list[str] = []
+    last_stop_message = [""]
+    transcript_path_ref: list[Path | None] = [_find_claude_transcript(work_path, active_sid)]
+    steer_sent_count = [0]
+    steer_submit_count = [0]
+    steer_queue_depth = [0]
+    steer_last_sent_at = [0.0]
+    post_steer_activity = [False]
+    steer_absorbed = [False]
+    saw_initial_prompt_submit = [False]
+    stop_hook_at = [0.0]
+    stop_grace_timer: list[threading.Timer | None] = [None]
+    hook_token = uuid.uuid4().hex
+    seen_assistant_blocks: set[str] = set()
+    seen_tool_results: set[str] = set()
+    tail_offset = [0]
+
+    def _cancel_stop_grace() -> None:
+        with state_lock:
+            tm = stop_grace_timer[0]
+            stop_grace_timer[0] = None
+        if tm is not None:
+            try:
+                tm.cancel()
+            except Exception:
+                pass
+
+    def _arm_stop_grace(delay: float = 3.5) -> None:
+        def _fire() -> None:
+            with state_lock:
+                stop_grace_timer[0] = None
+                if stop_ev.is_set() or cancel_token.cancelled:
+                    return
+                turn_ended[0] = True
+                stop_hook_at[0] = time.monotonic()
+            stop_ev.set()
+
+        with state_lock:
+            old = stop_grace_timer[0]
+            if old is not None:
+                try:
+                    old.cancel()
+                except Exception:
+                    pass
+            tm = threading.Timer(delay, _fire)
+            tm.daemon = True
+            stop_grace_timer[0] = tm
+            tm.start()
+
+    # When resuming an existing session, start tailing strictly after historical JSONL bytes
+    if resuming and transcript_path_ref[0] is not None:
+        try:
+            tail_offset[0] = transcript_path_ref[0].stat().st_size
+        except OSError:
+            tail_offset[0] = 0
+
+    def _emit_tl(ev_obj: dict[str, Any]) -> None:
+        if on_timeline is not None:
+            on_timeline(ev_obj)
+
+    def _drain_transcript() -> None:
+        tp = transcript_path_ref[0]
+        if tp is None or not tp.is_file():
+            found = _find_claude_transcript(work_path, active_sid)
+            if found is not None:
+                transcript_path_ref[0] = found
+                tp = found
+            else:
+                return
+        try:
+            sz = tp.stat().st_size
+            if sz <= tail_offset[0]:
+                return
+            with tp.open("rb") as fh:
+                fh.seek(tail_offset[0])
+                raw_chunk = fh.read()
+        except OSError:
+            return
+        if not raw_chunk:
+            return
+        # Only advance past complete newline-terminated JSONL records
+        nl_idx = raw_chunk.rfind(b"\n")
+        if nl_idx < 0:
+            return
+        tail_offset[0] += nl_idx + 1
+        lines = raw_chunk[: nl_idx + 1].decode("utf-8", errors="replace").splitlines()
+        for ln in lines:
+            s = ln.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            last_activity[0] = time.monotonic()
+            rtype = rec.get("type")
+            # Track Claude Code's native mid-turn steer queue-operation & post-steer LLM activity
+            if rtype == "queue-operation":
+                op_name = str(rec.get("operation") or "").lower()
+                reason = str(rec.get("reason") or "").lower()
+                with state_lock:
+                    if op_name == "enqueue":
+                        steer_queue_depth[0] += 1
+                    elif op_name in ("remove", "dequeue"):
+                        steer_queue_depth[0] = max(0, steer_queue_depth[0] - 1)
+                        if reason == "absorbed_mid_turn":
+                            steer_absorbed[0] = True
+                    elif op_name == "popall":
+                        steer_queue_depth[0] = 0
+                if op_name == "enqueue":
+                    _cancel_stop_grace()
+                continue
+            if rtype in ("api-request", "api-request-blob"):
+                should_cancel = False
+                with state_lock:
+                    if steer_sent_count[0] > 0 and (time.monotonic() - steer_last_sent_at[0]) >= 0.05:
+                        post_steer_activity[0] = True
+                        should_cancel = True
+                if should_cancel:
+                    _cancel_stop_grace()
+                continue
+            rec_uid = str(rec.get("uuid") or "")
+            msg_obj = rec.get("message")
+            if not isinstance(msg_obj, dict):
+                continue
+            content = msg_obj.get("content")
+            if not isinstance(content, list):
+                continue
+            if rtype == "assistant":
+                with state_lock:
+                    if steer_sent_count[0] > 0 and (time.monotonic() - steer_last_sent_at[0]) >= 0.05:
+                        post_steer_activity[0] = True
+                _cancel_stop_grace()
+                for bi, blk in enumerate(content):
+                    if not isinstance(blk, dict):
+                        continue
+                    btype = blk.get("type")
+                    bkey = f"{rec_uid}:{bi}:{btype}"
+                    if bkey in seen_assistant_blocks:
+                        continue
+                    seen_assistant_blocks.add(bkey)
+                    if btype == "thinking":
+                        th_txt = str(blk.get("thinking") or "").strip()
+                        if th_txt:
+                            tid = f"cc_th_{rec_uid or bi}"
+                            _emit_tl({"op": "thinking_delta", "id": tid, "delta": th_txt})
+                            _emit_tl({"op": "thinking_done", "id": tid})
+                            on_tool(f"Claude 思考（{len(th_txt)} 字）")
+                    elif btype == "tool_use":
+                        tid = str(blk.get("id") or f"cc_tool_{rec_uid}_{bi}")
+                        tname = str(blk.get("name") or "tool")
+                        title, detail = format_tool_step(tname, blk.get("input"))
+                        with state_lock:
+                            active_tools.add(tid)
+                            had_tool[0] = True
+                        _emit_tl({"op": "tool_start", "id": tid, "name": tname, "title": title, "detail": detail})
+                        on_tool(title)
+                    elif btype == "text":
+                        txt_s = str(blk.get("text") or "")
+                        if txt_s:
+                            with state_lock:
+                                sep = "\n\n" if (collected and not collected[-1].endswith("\n") and not txt_s.startswith("\n")) else ""
+                                piece = sep + txt_s
+                                collected.append(piece)
+                            _emit_tl({"op": "text_delta", "id": f"cc_txt_{rec_uid}_{bi}", "delta": txt_s})
+                            on_delta(piece)
+            elif rtype == "user":
+                for blk in content:
+                    if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                        continue
+                    tid = str(blk.get("tool_use_id") or "")
+                    if not tid or tid in seen_tool_results:
+                        continue
+                    seen_tool_results.add(tid)
+                    with state_lock:
+                        active_tools.discard(tid)
+                    is_err = bool(blk.get("is_error"))
+                    out_txt = _extract_generic_text(blk.get("content"))
+                    _emit_tl({
+                        "op": "tool_update",
+                        "id": tid,
+                        "status": "error" if is_err else "done",
+                        "output": out_txt[:1000],
+                    })
+
+    class _HookHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+            if (qs.get("t") or [""])[0] != hook_token:
+                self.send_response(403)
+                self.end_headers()
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+            try:
+                payload = json.loads(raw_body)
+            except Exception:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+
+            last_activity[0] = time.monotonic()
+            tp_raw = payload.get("transcript_path")
+            if isinstance(tp_raw, str) and tp_raw.strip():
+                p_cand = Path(tp_raw.strip())
+                if transcript_path_ref[0] is None:
+                    transcript_path_ref[0] = p_cand
+
+            ev_name = str(payload.get("hook_event_name") or "")
+            resp_obj: dict[str, Any] = {}
+
+            if ev_name == "UserPromptSubmit":
+                with state_lock:
+                    if not saw_initial_prompt_submit[0]:
+                        saw_initial_prompt_submit[0] = True
+                    else:
+                        steer_submit_count[0] += 1
+                _cancel_stop_grace()
+
+            elif ev_name == "PreToolUse":
+                _cancel_stop_grace()
+                _drain_transcript()
+                tname = str(payload.get("tool_name") or "tool")
+                tinp = payload.get("tool_input")
+                tid = str(payload.get("tool_use_id") or f"cc_hook_{uuid.uuid4().hex[:6]}")
+                title, detail = format_tool_step(tname, tinp)
+                with state_lock:
+                    active_tools.add(tid)
+                    had_tool[0] = True
+                    if steer_sent_count[0] > 0 and (time.monotonic() - steer_last_sent_at[0]) >= 0.05:
+                        post_steer_activity[0] = True
+                _emit_tl({"op": "tool_start", "id": tid, "name": tname, "title": title, "detail": detail})
+                on_tool(title)
+                if tname == "AskUserQuestion" and isinstance(tinp, dict):
+                    qs_norm = _normalize_ask_user_questions(tinp.get("questions"))
+                    if qs_norm:
+                        req = InteractionRequest(
+                            request_id=f"claude_q_{uuid.uuid4().hex[:8]}",
+                            kind="question",
+                            employee_name=employee.name,
+                            engine="claude",
+                            title="需要你的回答",
+                            tool_name="AskUserQuestion",
+                            questions=qs_norm,
+                        )
+                        ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                        if not ans.cancelled and ans.by_question:
+                            updated = dict(tinp)
+                            updated["answers"] = dict(ans.by_question)
+                            resp_obj = {
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "allow",
+                                    "updatedInput": updated,
+                                }
+                            }
+                            ans_preview = "\n".join(f"• {k}: {v}" for k, v in ans.by_question.items() if v)
+                            _emit_tl({"op": "tool_update", "id": tid, "status": "done", "output": ans_preview})
+                        else:
+                            resp_obj = {
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "permissionDecision": "deny",
+                                    "permissionDecisionReason": "用户取消了问题回答",
+                                }
+                            }
+                            _emit_tl({"op": "tool_update", "id": tid, "status": "denied", "output": "用户取消回答"})
+
+            elif ev_name == "PermissionRequest":
+                _cancel_stop_grace()
+                _drain_transcript()
+                tname = str(payload.get("tool_name") or "tool")
+                tinp = payload.get("tool_input")
+                tid = str(payload.get("tool_use_id") or "")
+                suggestions = payload.get("permission_suggestions")
+                if perm == "full_auto":
+                    resp_obj = {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PermissionRequest",
+                            "decision": {"behavior": "allow"},
+                        }
+                    }
+                else:
+                    req = _build_claude_approval_req(employee, tname, tinp, suggestions=suggestions)
+                    ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                    if not ans.cancelled and ans.kind in ("allow", "allow_session"):
+                        dec: dict[str, Any] = {"behavior": "allow"}
+                        if ans.kind == "allow_session" and isinstance(suggestions, list) and suggestions:
+                            dec["updatedPermissions"] = suggestions
+                        resp_obj = {
+                            "hookSpecificOutput": {
+                                "hookEventName": "PermissionRequest",
+                                "decision": dec,
+                            }
+                        }
+                    else:
+                        if tid:
+                            _emit_tl({"op": "tool_update", "id": tid, "status": "denied", "output": "用户拒绝执行"})
+                        resp_obj = {
+                            "hookSpecificOutput": {
+                                "hookEventName": "PermissionRequest",
+                                "decision": {"behavior": "deny", "message": "用户拒绝了本次操作"},
+                            }
+                        }
+
+            elif ev_name in ("PostToolUse", "PostToolUseFailure"):
+                _cancel_stop_grace()
+                tid = str(payload.get("tool_use_id") or "")
+                with state_lock:
+                    active_tools.discard(tid)
+                is_fail = ev_name == "PostToolUseFailure"
+                raw_out = payload.get("error") if is_fail else payload.get("tool_response")
+                out_s = _extract_generic_text(raw_out) if raw_out is not None else ""
+                _emit_tl({
+                    "op": "tool_update",
+                    "id": tid,
+                    "status": "error" if is_fail else "done",
+                    "output": out_s[:1000],
+                })
+                _drain_transcript()
+
+            elif ev_name == "Stop":
+                if isinstance(payload.get("last_assistant_message"), str):
+                    with state_lock:
+                        last_stop_message[0] = payload["last_assistant_message"]
+                _drain_transcript()
+                with state_lock:
+                    unsubmitted = steer_sent_count[0] > steer_submit_count[0]
+                    queued_left = steer_queue_depth[0] > 0
+                    steer_unanswered = (
+                        steer_sent_count[0] > 0
+                        and not post_steer_activity[0]
+                        and not steer_absorbed[0]
+                    )
+                    need_grace = unsubmitted or queued_left or steer_unanswered
+                if need_grace:
+                    # A late steer may be queued to launch a follow-up turn right after this Stop;
+                    # arm a short grace timer so Turn 2 cancels it cleanly, while absorbed/idle stops NEVER hang!
+                    _arm_stop_grace(3.5)
+                else:
+                    _cancel_stop_grace()
+                    with state_lock:
+                        turn_ended[0] = True
+                        stop_hook_at[0] = time.monotonic()
+                    stop_ev.set()
+
+            body_bytes = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body_bytes)))
+                self.end_headers()
+                self.wfile.write(body_bytes)
+            except Exception:
+                pass
+
+        def log_message(self, *_args: Any) -> None:
+            pass
+
+    class _HookServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = _HookServer(("127.0.0.1", 0), _HookHandler)
+    port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+
+    hook_url = f"http://127.0.0.1:{port}/hook?t={hook_token}"
+    hooks_cfg = {
+        "hooks": {
+            "UserPromptSubmit": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]}],
+            "PermissionRequest": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 600}]}],
+            "PreToolUse": [
+                {"matcher": "AskUserQuestion", "hooks": [{"type": "http", "url": hook_url, "timeout": 600}]},
+                {"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]},
+            ],
+            "PostToolUse": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]}],
+            "PostToolUseFailure": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]}],
+            "Stop": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]}],
+        }
+    }
+
+    settings_file = ""
+    proc = None
+    pty_buf: list[str] = []
+    pty_buf_lock = threading.Lock()
+    stop_bg = threading.Event()
+    trust_handled = [False]
+
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="cc_hooks_", delete=False, encoding="utf-8") as tf:
+            json.dump(hooks_cfg, tf, ensure_ascii=False)
+            settings_file = tf.name
+
+        args: list[str] = ["--ax-screen-reader", "--settings", settings_file]
+        if resuming:
+            args.extend(["--resume", active_sid])
+        else:
+            args.extend(["--session-id", active_sid])
+        if model:
+            args.extend(["--model", model])
+        if effort:
+            args.extend(["--effort", effort])
+        if perm == "full_auto":
+            args.append("--dangerously-skip-permissions")
+        elif perm == "accept_edit":
+            args.extend(["--permission-mode", "acceptEdits"])
+        elif perm == "plan":
+            args.extend(["--permission-mode", "plan"])
+        else:
+            args.extend(["--permission-mode", "manual"])
+        for d in extra_dirs:
+            if d and os.path.isdir(d):
+                args.extend(["--add-dir", d])
+        args.extend(_split_extra_args(cfg.extra_args))
+        args.extend(_split_extra_args(employee.extra_args))
+
+        cmd = _wrap_command(exe, args)
+        env = os.environ.copy()
+        if extra_env:
+            for k, v in extra_env.items():
+                if v is not None:
+                    env[k] = v
+        env["TERM"] = "xterm-256color"
+        env["PYTHONIOENCODING"] = "utf-8"
+        no_px_parts = [x.strip() for x in (env.get("NO_PROXY") or env.get("no_proxy") or "").split(",") if x.strip()]
+        for host in ("127.0.0.1", "localhost", "::1"):
+            if host not in no_px_parts:
+                no_px_parts.append(host)
+        env["NO_PROXY"] = ",".join(no_px_parts)
+        env["no_proxy"] = env["NO_PROXY"]
+
+        proc = winpty.PtyProcess.spawn(cmd, cwd=work_path, env=env, dimensions=(40, 140))
+
+        def _kill_pty() -> None:
+            if proc is not None:
+                try:
+                    if proc.isalive():
+                        proc.write("\x03")
+                except Exception:
+                    pass
+                try:
+                    if proc.isalive():
+                        proc.terminate(force=True)
+                except Exception:
+                    pass
+            stop_ev.set()
+
+        cancel_token.register_closer(_kill_pty)
+
+        def _write_bracketed_paste(text: str) -> bool:
+            if proc is None or not proc.isalive():
+                return False
+            clean = (text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\x1b[201~", "")
+            try:
+                proc.write("\x1b[200~")
+                chunk_sz = 2048
+                for i in range(0, len(clean), chunk_sz):
+                    if not proc.isalive() or cancel_token.cancelled:
+                        return False
+                    proc.write(clean[i : i + chunk_sz])
+                    if i + chunk_sz < len(clean):
+                        time.sleep(0.01)
+                proc.write("\x1b[201~")
+                time.sleep(0.16)
+                proc.write("\r")
+                last_activity[0] = time.monotonic()
+                return True
+            except Exception:
+                return False
+
+        def _handle_trust_prompt() -> None:
+            req = InteractionRequest(
+                request_id=f"claude_trust_{uuid.uuid4().hex[:8]}",
+                kind="approval",
+                employee_name=employee.name,
+                engine="claude",
+                title="工作目录信任确认",
+                tool_name="Workspace Trust",
+                summary=f"Claude Code 请求信任并访问当前项目目录：\n{work_path}",
+                detail="这是 Claude Code 交互模式首次进入该目录时的安全确认。同意后 Claude Code 会记住该目录的信任状态。",
+                options=[
+                    {"id": "allow", "label": "信任此目录", "kind": "allow", "description": "允许 Claude Code 在此目录运行并记住"},
+                    {"id": "deny", "label": "拒绝", "kind": "deny", "description": "拒绝信任并取消本次调用"},
+                ],
+            )
+            ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+            if not ans.cancelled and ans.kind in ("allow", "allow_session"):
+                try:
+                    if proc is not None and proc.isalive():
+                        proc.write("y\r")
+                except Exception:
+                    pass
+            else:
+                trust_denied[0] = True
+                try:
+                    if proc is not None and proc.isalive():
+                        proc.write("n\r")
+                except Exception:
+                    pass
+                stop_ev.set()
+
+        def _pty_reader() -> None:
+            while proc is not None and proc.isalive() and not stop_bg.is_set():
+                try:
+                    data = proc.read(4096)
+                except EOFError:
+                    break
+                except Exception:
+                    break
+                if not data:
+                    continue
+                last_activity[0] = time.monotonic()
+                clean = _ANSI_STRIP_RE.sub("", data)
+                with pty_buf_lock:
+                    pty_buf.append(clean)
+                    if len(pty_buf) > 200:
+                        joined_tmp = "".join(pty_buf)[-12000:]
+                        pty_buf[:] = [joined_tmp]
+                    tail_txt = "".join(pty_buf)[-1200:]
+                if not trust_handled[0] and (
+                    "Yes, I trust this folder" in tail_txt
+                    or "Accessing workspace:" in tail_txt
+                    or "Enter y/n:" in tail_txt
+                ):
+                    trust_handled[0] = True
+                    threading.Thread(target=_handle_trust_prompt, daemon=True).start()
+            stop_ev.set()
+
+        def _tailer_loop() -> None:
+            while not stop_bg.wait(0.14):
+                _drain_transcript()
+
+        idle_limit = 0 if timeout <= 0 else max(15, int(timeout))
+        tool_grace = 0 if timeout <= 0 else max(timeout * 4, 1800)
+
+        def _watchdog() -> None:
+            if idle_limit <= 0:
+                return
+            while not stop_bg.wait(1.0):
+                if cancel_token.cancelled or stop_ev.is_set():
+                    return
+                if waiting_interaction[0] > 0:
+                    last_activity[0] = time.monotonic()
+                    continue
+                with state_lock:
+                    busy = bool(active_tools) or had_tool[0]
+                lim = tool_grace if busy else idle_limit
+                if time.monotonic() - last_activity[0] >= lim:
+                    timed_out[0] = True
+                    _kill_pty()
+                    return
+
+        t_pty = threading.Thread(target=_pty_reader, daemon=True)
+        t_tail = threading.Thread(target=_tailer_loop, daemon=True)
+        t_watch = threading.Thread(target=_watchdog, daemon=True)
+        t_pty.start()
+        t_tail.start()
+        t_watch.start()
+
+        # Wait for Claude interactive prompt to become ready (up to 20s, pausing while trust modal is open)
+        ready_deadline = time.monotonic() + 20.0
+        while time.monotonic() < ready_deadline:
+            if cancel_token.cancelled or trust_denied[0] or not proc.isalive():
+                break
+            if waiting_interaction[0] > 0:
+                ready_deadline = time.monotonic() + 15.0
+                time.sleep(0.2)
+                continue
+            with pty_buf_lock:
+                joined_now = "".join(pty_buf)
+            tail_now = joined_now[-600:]
+            has_prompt_marker = (
+                'Try "' in joined_now
+                or "❯" in tail_now
+                or "\n$" in tail_now
+                or "\r$" in tail_now
+                or "\n>" in tail_now
+                or "Type a message" in tail_now
+                or "shortcuts" in tail_now
+                or ("Claude Code" in joined_now and ("$" in tail_now or ">" in tail_now))
+            )
+            if has_prompt_marker and "Enter y/n" not in tail_now and "Accessing workspace" not in tail_now:
+                break
+            time.sleep(0.18)
+
+        if cancel_token.cancelled:
+            return ExecutionResult(text="", session_id=active_sid if resuming else "", stopped=True)
+        if trust_denied[0]:
+            return ExecutionResult(
+                text="",
+                session_id=active_sid if resuming else "",
+                error="已拒绝 Claude Code 信任该工作目录，本次调用已取消。",
+            )
+        if not proc.isalive():
+            with pty_buf_lock:
+                err_tail = "".join(pty_buf).strip()[-500:]
+            if resuming:
+                return _run_claude_interactive(
+                    exe, employee, cfg, fallback_prompt or prompt, cwd, extra_dirs, "", False,
+                    timeout, cancel_token, on_delta, on_tool,
+                    extra_env=extra_env, live_handle=live_handle,
+                    on_turn_split=on_turn_split, on_timeline=on_timeline,
+                    on_interaction=on_interaction,
+                )
+            return ExecutionResult(text="", error=f"Claude Code 交互模式启动失败：{err_tail or '进程提前退出'}")
+
+        time.sleep(0.25)
+        if not _write_bracketed_paste(prompt):
+            return ExecutionResult(text="", error="向 Claude Code 交互终端发送提示词失败。")
+
+        if live_handle is not None:
+            def _do_pty_steer(steer_txt: str, _imgs: list[str]) -> bool:
+                if cancel_token.cancelled or stop_ev.is_set() or proc is None or not proc.isalive():
+                    return False
+                _cancel_stop_grace()
+                _drain_transcript()
+                with state_lock:
+                    steer_sent_count[0] += 1
+                    steer_last_sent_at[0] = time.monotonic()
+                    post_steer_activity[0] = False
+                    steer_absorbed[0] = False
+                ok = _write_bracketed_paste(steer_txt)
+                if not ok:
+                    with state_lock:
+                        steer_sent_count[0] = max(0, steer_sent_count[0] - 1)
+                    return False
+                # Split the assistant bubble RIGHT NOW (matching Codex turn/steer), so Turn 1 stays above
+                # the user's live-steer message and Claude's steered reply streams directly below it!
+                if on_turn_split is not None:
+                    with state_lock:
+                        prev_txt = "".join(collected).strip() or last_stop_message[0].strip()
+                        collected.clear()
+                        last_stop_message[0] = ""
+                        elapsed_s = f"{time.monotonic() - started_at[0]:.1f}s · 交互模式"
+                        started_at[0] = time.monotonic()
+                    on_turn_split(prev_txt, active_sid, elapsed_s)
+                snippet = " ".join(steer_txt.splitlines()).strip()[:48]
+                on_tool(f"⚡ 已向 Claude 交互会话插入指令: {snippet}")
+                return True
+
+            live_handle.attach(_do_pty_steer, mode_label="claude_interactive")
+
+        # Wait for Stop hook (or process exit / cancellation)
+        while not stop_ev.wait(0.2):
+            if cancel_token.cancelled:
+                break
+            if proc is None or not proc.isalive():
+                break
+
+        # Brief drain so final JSONL assistant records flushed ~200ms after Stop are captured cleanly
+        if turn_ended[0] and not cancel_token.cancelled:
+            prev_off = tail_offset[0]
+            stable_ticks = 0
+            for _ in range(7):
+                _drain_transcript()
+                with state_lock:
+                    stop_fb_now = last_stop_message[0].strip()
+                    col_now = "".join(collected).strip()
+                if stop_fb_now and stop_fb_now in col_now:
+                    break
+                if tail_offset[0] == prev_off:
+                    stable_ticks += 1
+                    if stable_ticks >= 2 and (time.monotonic() - stop_hook_at[0]) >= 0.30:
+                        break
+                else:
+                    prev_off = tail_offset[0]
+                    stable_ticks = 0
+                time.sleep(0.08)
+
+        # Graceful /exit so Claude finishes writing session state cleanly
+        if proc is not None and proc.isalive() and not cancel_token.cancelled:
+            try:
+                proc.write("/exit\r")
+                t_end = time.monotonic() + 2.0
+                while proc.isalive() and time.monotonic() < t_end:
+                    time.sleep(0.1)
+            except Exception:
+                pass
+    finally:
+        _cancel_stop_grace()
+        stop_bg.set()
+        if live_handle is not None:
+            live_handle.detach()
+        if proc is not None:
+            try:
+                cancel_token.unregister_closer(_kill_pty)
+            except Exception:
+                pass
+            try:
+                if proc.isalive():
+                    proc.terminate(force=True)
+            except Exception:
+                pass
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
+        if settings_file:
+            try:
+                os.unlink(settings_file)
+            except OSError:
+                pass
+
+    elapsed = f"{time.monotonic() - started_at[0]:.1f}s · 交互模式"
+    with state_lock:
+        final_text = "".join(collected).strip()
+        stop_fb = last_stop_message[0].strip()
+        busy_flag = bool(active_tools) or had_tool[0]
+
+    if not final_text and stop_fb:
+        final_text = stop_fb
+        _emit_tl({"op": "text_delta", "id": "cc_stop_fb", "delta": final_text})
+        on_delta(final_text)
+
+    if cancel_token.cancelled:
+        return ExecutionResult(text=final_text, session_id=active_sid, meta=elapsed, stopped=True)
+    if timed_out[0]:
+        lim_shown = tool_grace if busy_flag else idle_limit
+        return ExecutionResult(
+            text=final_text,
+            session_id=active_sid,
+            meta=elapsed,
+            error=f"Claude Code 交互模式无新输出超时（连续 {lim_shown}s 无进展；可在「设置 → 超时(秒)」设为 0 取消限时）",
+        )
+    if not final_text and not turn_ended[0]:
+        if resuming:
+            return _run_claude_interactive(
+                exe, employee, cfg, fallback_prompt or prompt, cwd, extra_dirs, "", False,
+                timeout, cancel_token, on_delta, on_tool,
+                extra_env=extra_env, live_handle=live_handle,
+                on_turn_split=on_turn_split, on_timeline=on_timeline,
+                on_interaction=on_interaction,
+            )
+        with pty_buf_lock:
+            tail_err = "".join(pty_buf).strip()[-480:]
+        return ExecutionResult(
+            text="",
+            session_id=active_sid if resuming else "",
+            meta=elapsed,
+            error=f"Claude Code 交互会话未返回结果：{tail_err or '进程已退出'}",
+        )
+    return ExecutionResult(text=final_text, session_id=active_sid, meta=elapsed)
 
 
 def _run_claude(
@@ -1800,7 +3256,11 @@ def _run_claude(
     live_handle: LiveTurnHandle | None = None,
     use_stream_input: bool = True,
     on_turn_split: Callable[[str, str, str], None] | None = None,
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
 ) -> ExecutionResult:
+    perm = (employee.permission_mode or cfg.permission_mode or "default").strip()
+    use_stdio_perm = bool(use_stream_input and on_interaction is not None)
     args = [
         "-p",
         "--output-format",
@@ -1810,6 +3270,8 @@ def _run_claude(
     ]
     if use_stream_input:
         args.extend(["--input-format", "stream-json", "--replay-user-messages"])
+    if use_stdio_perm:
+        args.extend(["--permission-prompt-tool", "stdio"])
 
     model = (employee.model or cfg.default_model).strip()
     if model:
@@ -1819,13 +3281,17 @@ def _run_claude(
     if effort:
         args.extend(["--effort", effort])
 
-    perm = (employee.permission_mode or cfg.permission_mode or "default").strip()
     if perm == "accept_edit":
         args.extend(["--permission-mode", "acceptEdits"])
     elif perm == "plan":
         args.extend(["--permission-mode", "plan"])
     elif perm == "full_auto":
-        args.append("--dangerously-skip-permissions")
+        if use_stdio_perm:
+            args.extend(["--permission-mode", "manual"])
+        else:
+            args.append("--dangerously-skip-permissions")
+    else:
+        args.extend(["--permission-mode", "manual"])
 
     for d in extra_dirs:
         if d and os.path.isdir(d):
@@ -1848,7 +3314,66 @@ def _run_claude(
     had_tool = [False]
     need_turn_sep = [False]
     saw_initial_user = [False]
+    waiting_interaction = [0]
+    last_activity_ref = [time.monotonic()]
     started_at = time.monotonic()
+    block_types: dict[int, tuple[str, str]] = {}
+    tool_json_bufs: dict[int, list[str]] = {}
+    tool_names_by_idx: dict[int, str] = {}
+    txt_seq = [0]
+
+    def _emit_tl(ev_obj: dict[str, Any]) -> None:
+        if on_timeline is not None:
+            on_timeline(ev_obj)
+
+    def _handle_control_request(ev: dict[str, Any], ctrl: _BiStreamCtrl | None) -> None:
+        req_id = str(ev.get("request_id") or "")
+        inner = ev.get("request") if isinstance(ev.get("request"), dict) else {}
+        subtype = str(inner.get("subtype") or "")
+        if not req_id or ctrl is None:
+            return
+        if subtype == "can_use_tool":
+            tname = str(inner.get("tool_name") or "tool")
+            tinp = inner.get("input") if isinstance(inner.get("input"), dict) else {}
+            suggestions = inner.get("permission_suggestions")
+            if tname == "AskUserQuestion":
+                qs_norm = _normalize_ask_user_questions(tinp.get("questions"))
+                req = InteractionRequest(
+                    request_id=req_id,
+                    kind="question",
+                    employee_name=employee.name,
+                    engine="claude",
+                    title="需要你的回答",
+                    tool_name="AskUserQuestion",
+                    questions=qs_norm,
+                )
+                ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity_ref)
+                if not ans.cancelled and ans.by_question:
+                    updated = dict(tinp)
+                    updated["answers"] = dict(ans.by_question)
+                    resp_payload = {"behavior": "allow", "updatedInput": updated}
+                else:
+                    resp_payload = {"behavior": "deny", "message": "用户取消了问题回答"}
+            elif perm == "full_auto":
+                resp_payload = {"behavior": "allow", "updatedInput": tinp}
+            else:
+                req = _build_claude_approval_req(employee, tname, tinp, suggestions=suggestions)
+                ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity_ref)
+                if not ans.cancelled and ans.kind in ("allow", "allow_session"):
+                    resp_payload = {"behavior": "allow", "updatedInput": tinp}
+                    if ans.kind == "allow_session" and isinstance(suggestions, list) and suggestions:
+                        resp_payload["updatedPermissions"] = suggestions
+                else:
+                    resp_payload = {"behavior": "deny", "message": "用户拒绝了本次操作"}
+            ctrl.write_line(json.dumps({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": req_id, "response": resp_payload},
+            }, ensure_ascii=False))
+        else:
+            ctrl.write_line(json.dumps({
+                "type": "control_response",
+                "response": {"subtype": "success", "request_id": req_id, "response": {}},
+            }, ensure_ascii=False))
 
     def _is_replayed_user_text(ev_dict: dict) -> bool:
         if ev_dict.get("parent_tool_use_id") is not None:
@@ -1885,6 +3410,7 @@ def _run_claude(
             ev = json.loads(line)
         except json.JSONDecodeError:
             collected.append(line + "\n")
+            _emit_tl({"op": "text_delta", "id": "cc_plain", "delta": line + "\n"})
             on_delta(line + "\n")
             streamed_any = True
             return
@@ -1895,16 +3421,29 @@ def _run_claude(
             new_session = ev["session_id"]
 
         ev_type = ev.get("type", "")
+        if ev_type == "control_request":
+            threading.Thread(target=_handle_control_request, args=(ev, ctrl), daemon=True).start()
+            return
         if ev_type == "user":
             # Tool result or replayed user/steered message
             active_tools.clear()
+            msg_obj = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            content_u = msg_obj.get("content") if isinstance(msg_obj.get("content"), list) else []
+            for blk in content_u:
+                if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                    tid = str(blk.get("tool_use_id") or "")
+                    is_err = bool(blk.get("is_error"))
+                    out_s = _extract_generic_text(blk.get("content"))
+                    _emit_tl({
+                        "op": "tool_update",
+                        "id": tid,
+                        "status": "error" if is_err else "done",
+                        "output": out_s[:1000],
+                    })
             if _is_replayed_user_text(ev):
                 if not saw_initial_user[0]:
                     saw_initial_user[0] = True
                 elif ctrl is not None and ctrl.pending_steers > 0:
-                    # Claude merged the mid-turn steer directly into the active turn:
-                    # split the bubble right here so the steered reply appears BELOW the user's steer message
-                    # and consume pending_steers so the upcoming `result` closes cleanly without a 15s stall.
                     ctrl.pending_steers -= 1
                     turn_txt = "".join(collected).strip() or result_fallback.strip()
                     elapsed_s = f"{time.monotonic() - started_at:.1f}s"
@@ -1920,25 +3459,62 @@ def _run_claude(
         if ev_type == "stream_event":
             inner = ev.get("event") or {}
             itype = inner.get("type", "")
-            if itype == "content_block_delta":
+            b_idx = int(inner.get("index", 0) or 0)
+            if itype == "content_block_start":
+                cb = inner.get("content_block") or {}
+                btype = str(cb.get("type") or "")
+                if btype == "thinking":
+                    tid = f"cc_th_{b_idx}_{len(block_types)}"
+                    block_types[b_idx] = ("thinking", tid)
+                elif btype == "tool_use" and cb.get("name"):
+                    tid = str(cb.get("id") or f"cc_t_{b_idx}")
+                    tname = str(cb["name"])
+                    block_types[b_idx] = ("tool_use", tid)
+                    tool_names_by_idx[b_idx] = tname
+                    tool_json_bufs[b_idx] = []
+                    active_tools.add(tid)
+                    had_tool[0] = True
+                    _emit_tl({"op": "tool_start", "id": tid, "name": tname, "title": tname, "detail": ""})
+                    on_tool(f"调用工具: {tname}")
+                elif btype == "text":
+                    txt_seq[0] += 1
+                    block_types[b_idx] = ("text", f"cc_txt_{txt_seq[0]}")
+            elif itype == "content_block_delta":
                 delta = inner.get("delta") or {}
-                if delta.get("type") == "text_delta" and delta.get("text"):
+                dtype = delta.get("type")
+                if dtype == "text_delta" and delta.get("text"):
                     chunk = str(delta["text"])
                     if need_turn_sep[0]:
                         need_turn_sep[0] = False
                         chunk = "\n\n" + chunk
                     collected.append(chunk)
+                    seg_id = block_types.get(b_idx, ("text", "cc_txt"))[1]
+                    _emit_tl({"op": "text_delta", "id": seg_id, "delta": chunk})
                     on_delta(chunk)
                     streamed_any = True
-                elif delta.get("type") == "thinking_delta":
+                elif dtype == "thinking_delta" and delta.get("thinking"):
+                    seg_id = block_types.get(b_idx, ("thinking", f"cc_th_{b_idx}"))[1]
+                    _emit_tl({"op": "thinking_delta", "id": seg_id, "delta": str(delta["thinking"])})
                     on_tool("深度思考中…")
-            elif itype == "content_block_start":
-                cb = inner.get("content_block") or {}
-                if cb.get("type") == "tool_use" and cb.get("name"):
-                    tid = str(cb.get("id") or cb["name"])
-                    active_tools.add(tid)
-                    had_tool[0] = True
-                    on_tool(f"调用工具: {cb['name']}")
+                elif dtype == "input_json_delta" and delta.get("partial_json"):
+                    tool_json_bufs.setdefault(b_idx, []).append(str(delta["partial_json"]))
+            elif itype == "content_block_stop":
+                binfo = block_types.pop(b_idx, None)
+                if binfo is not None:
+                    if binfo[0] == "thinking":
+                        _emit_tl({"op": "thinking_done", "id": binfo[1]})
+                    elif binfo[0] == "tool_use":
+                        raw_j = "".join(tool_json_bufs.pop(b_idx, []))
+                        tname = tool_names_by_idx.pop(b_idx, "tool")
+                        parsed_in: object = {}
+                        if raw_j.strip():
+                            try:
+                                parsed_in = json.loads(raw_j)
+                            except Exception:
+                                parsed_in = raw_j
+                        title, detail = format_tool_step(tname, parsed_in)
+                        _emit_tl({"op": "tool_update", "id": binfo[1], "title": title, "detail": detail})
+                        on_tool(title)
         elif ev_type == "assistant":
             msg = ev.get("message") or {}
             content = msg.get("content") or []
@@ -1949,15 +3525,19 @@ def _run_claude(
                     btype = block.get("type")
                     if btype == "tool_use" and block.get("name"):
                         tid = str(block.get("id") or block["name"])
+                        tname = str(block["name"])
+                        title, detail = format_tool_step(tname, block.get("input"))
                         active_tools.add(tid)
                         had_tool[0] = True
-                        on_tool(f"调用工具: {block['name']}")
+                        _emit_tl({"op": "tool_start", "id": tid, "name": tname, "title": title, "detail": detail})
+                        on_tool(title)
                     elif btype == "text" and block.get("text") and not streamed_any:
                         chunk = str(block["text"])
                         if need_turn_sep[0]:
                             need_turn_sep[0] = False
                             chunk = "\n\n" + chunk
                         collected.append(chunk)
+                        _emit_tl({"op": "text_delta", "id": "cc_asst", "delta": chunk})
                         on_delta(chunk)
                         streamed_any = True
         elif ev_type == "result":
@@ -1986,12 +3566,16 @@ def _run_claude(
                         on_turn_split(turn_txt, new_session, turn_meta)
                     streamed_any = False
                     had_tool[0] = False
-                    # Generous grace so Turn 2 server-side thinking never prematurely detaches live_handle
-                    ctrl.schedule_close_if_idle(15.0)
+                    ctrl.schedule_close_if_idle(4.5)
                 else:
                     ctrl.close_stdin()
 
     tool_grace = 0 if timeout <= 0 else max(timeout * 4, 1800)
+    pre_lines = (
+        [json.dumps({"type": "control_request", "request_id": "init_1", "request": {"subtype": "initialize"}})]
+        if use_stdio_perm
+        else None
+    )
     if use_stream_input:
         code, stderr_text, timed_out = _run_bidirectional_stream(
             cmd,
@@ -2003,10 +3587,12 @@ def _run_claude(
             extra_env=extra_env,
             is_tool_active=lambda: bool(active_tools) or had_tool[0],
             tool_idle_limit=tool_grace,
+            is_waiting_interaction=lambda: waiting_interaction[0] > 0,
             live_handle=live_handle,
             steer_formatter=_fmt_claude_user,
             on_steer_sent=_on_steer_sent,
             mode_label="claude_stream",
+            pre_initial_lines=pre_lines,
         )
     else:
         code, stderr_text, timed_out = _run_subprocess_stream(
@@ -2019,6 +3605,7 @@ def _run_claude(
             extra_env=extra_env,
             is_tool_active=lambda: bool(active_tools) or had_tool[0],
             tool_idle_limit=tool_grace,
+            is_waiting_interaction=lambda: waiting_interaction[0] > 0,
         )
 
     if cancel_token.cancelled:
@@ -2034,6 +3621,7 @@ def _run_claude(
     final_text = "".join(collected).strip()
     if not final_text and result_fallback:
         final_text = result_fallback.strip()
+        _emit_tl({"op": "text_delta", "id": "cc_res_fb", "delta": final_text})
         on_delta(final_text)
 
     if code != 0 or error_lines:
@@ -2043,17 +3631,27 @@ def _run_claude(
                 timeout, cancel_token, on_delta, on_tool,
                 extra_env=extra_env, fallback_prompt=fallback_prompt,
                 live_handle=live_handle, use_stream_input=False,
+                on_timeline=on_timeline, on_interaction=on_interaction,
             )
         if use_resume and session_id and not final_text:
             return _run_claude(
                 exe, employee, cfg, fallback_prompt or prompt, cwd, extra_dirs, "", False,
                 timeout, cancel_token, on_delta, on_tool,
                 extra_env=extra_env, live_handle=live_handle, use_stream_input=use_stream_input,
+                on_timeline=on_timeline, on_interaction=on_interaction,
             )
         err = "\n".join(error_lines) or stderr_text or f"Claude Code 退出码 {code}"
         return ExecutionResult(text=final_text, session_id=new_session, meta=" · ".join(meta_parts), error=err)
 
     return ExecutionResult(text=final_text, session_id=new_session, meta=" · ".join(meta_parts))
+
+
+def _codex_retry_notice(event: dict, message: str) -> bool:
+    for key in ("willRetry", "will_retry"):
+        if key in event:
+            return event[key] is True
+    # Older exec --json versions only expose the CLI's numbered retry message.
+    return bool(re.match(r"^Reconnecting\s*(?:\.{3}|…)\s*\d+\s*/\s*\d+\b", message.strip(), re.I))
 
 
 def _run_codex_app_server(
@@ -2074,6 +3672,8 @@ def _run_codex_app_server(
     image_paths: list[str] | None = None,
     live_handle: LiveTurnHandle | None = None,
     on_turn_split: Callable[[str, str, str], None] | None = None,
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
 ) -> ExecutionResult | None:
     """Run Codex via `codex app-server --stdio` JSON-RPC 2.0 for native `turn/steer` live steering & token deltas.
 
@@ -2083,9 +3683,9 @@ def _run_codex_app_server(
     effort = (employee.reasoning_effort or "").strip()
     valid_imgs = [p for p in (image_paths or []) if p and os.path.isfile(p)][:4]
     perm = (employee.permission_mode or cfg.permission_mode or "full_auto").strip()
-    work_path = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
+    work_path = _validate_workdir(cwd)
 
-    args = ["app-server", "--stdio"]
+    args = ["app-server", "--stdio", "--enable", "default_mode_request_user_input"]
     if effort:
         args.extend(["-c", f'model_reasoning_effort="{effort}"'])
     cmd = _wrap_command(exe, args)
@@ -2123,11 +3723,20 @@ def _run_codex_app_server(
     turn_status = [""]
     errors: list[str] = []
     item_texts: dict[str, str] = {}
-    ordered_ids: list[str] = []
+    flushed_item_texts: dict[str, str] = {}
     active_items: set[str] = set()
+    item_meta_cache: dict[str, dict[str, Any]] = {}
+    waiting_interaction = [0]
+    async_question_ids: set[str] = set()
+    async_followup_inflight = [0]
+    turn_params_template: dict[str, Any] = {}
     is_image_task = [bool(valid_imgs) or bool(_IMAGEGEN_HINT_RE.search(prompt or ""))]
     timed_out = [False]
     stdin_closed = [False]
+
+    def _emit_tl(ev_obj: dict[str, Any]) -> None:
+        if on_timeline is not None:
+            on_timeline(ev_obj)
 
     def _send_raw(obj: dict[str, Any]) -> bool:
         with io_lock:
@@ -2182,15 +3791,305 @@ def _run_codex_app_server(
         except Exception:
             pass
 
-    def _handle_server_request(rid: Any, method: str, _params: dict[str, Any]) -> None:
-        if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
-            dec = "acceptForSession" if perm in ("full_auto", "accept_edit") else "decline"
+    def _handle_server_request(rid: Any, method: str, params: dict[str, Any]) -> None:
+        if method == "item/commandExecution/requestApproval":
+            if perm == "full_auto":
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"decision": "acceptForSession"}})
+                return
+            cmd_txt = str(params.get("command") or "").strip()
+            req_cwd = str(params.get("cwd") or work_path).strip()
+            reason = str(params.get("reason") or "").strip()
+            req_kind = str(params.get("kind") or "command").strip()
+            amendment = params.get("proposedExecpolicyAmendment")
+            det_lines = []
+            if cmd_txt:
+                det_lines.append(f"命令:\n{cmd_txt}")
+            if req_cwd:
+                det_lines.append(f"目录: {req_cwd}")
+            if reason:
+                det_lines.append(f"原因: {reason}")
+            opts: list[dict[str, Any]] = [
+                {"id": "accept", "label": "允许本次", "kind": "allow", "description": "仅执行本次命令"},
+            ]
+            if req_kind != "humanCommand":
+                if isinstance(amendment, list) and amendment:
+                    opts.append({
+                        "id": "accept_policy",
+                        "label": "允许并记住规则",
+                        "kind": "allow_session",
+                        "description": "允许执行并保存命令白名单规则：" + " ".join(str(x) for x in amendment),
+                    })
+                else:
+                    opts.append({
+                        "id": "acceptForSession",
+                        "label": "本会话允许",
+                        "kind": "allow_session",
+                        "description": "本会话内同类命令不再重复确认",
+                    })
+            opts.extend([
+                {"id": "decline", "label": "拒绝", "kind": "deny", "description": "拒绝本次命令但允许 Codex 继续思考"},
+                {"id": "cancel", "label": "拒绝并中止", "kind": "cancel", "description": "拒绝并立即中断本轮任务"},
+            ])
+            req = InteractionRequest(
+                request_id=f"codex_cmd_{rid}",
+                kind="approval",
+                employee_name=employee.name,
+                engine="codex",
+                title="命令执行审批",
+                tool_name="Shell",
+                summary=f"执行命令: {(cmd_txt.splitlines()[0] if cmd_txt else '未知命令')[:80]}",
+                detail="\n\n".join(det_lines),
+                options=opts,
+            )
+            ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+            if ans.cancelled or ans.option_id == "decline":
+                dec: Any = "decline"
+            elif ans.option_id == "cancel":
+                dec = "cancel"
+            elif ans.option_id == "accept_policy" and isinstance(amendment, list) and amendment:
+                dec = {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": [str(x) for x in amendment]}}
+            elif ans.option_id == "acceptForSession":
+                dec = "acceptForSession"
+            else:
+                dec = "accept"
+            iid = str(params.get("itemId") or "")
+            if dec in ("decline", "cancel") and iid:
+                _emit_tl({"op": "tool_update", "id": iid, "status": "denied", "output": "用户拒绝执行"})
             _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"decision": dec}})
+
+        elif method == "item/fileChange/requestApproval":
+            if perm in ("full_auto", "accept_edit"):
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"decision": "acceptForSession"}})
+                return
+            iid = str(params.get("itemId") or "")
+            cached = item_meta_cache.get(iid) or {}
+            changes = cached.get("changes") if isinstance(cached.get("changes"), list) else []
+            file_lines: list[str] = []
+            for ch in changes[:20]:
+                if isinstance(ch, dict):
+                    p = str(ch.get("path") or ch.get("file") or "")
+                    k = str(ch.get("kind") or "")
+                    if p:
+                        file_lines.append(f"{k}: {p}" if k else p)
+            reason = str(params.get("reason") or "").strip()
+            grant_root = str(params.get("grantRoot") or "").strip()
+            det_parts = []
+            if file_lines:
+                det_parts.append("涉及文件:\n" + "\n".join(file_lines))
+            if grant_root:
+                det_parts.append(f"申请写权限根目录: {grant_root}")
+            if reason:
+                det_parts.append(f"原因: {reason}")
+            req = InteractionRequest(
+                request_id=f"codex_fc_{rid}",
+                kind="approval",
+                employee_name=employee.name,
+                engine="codex",
+                title="文件修改审批",
+                tool_name="FileChange",
+                summary=f"应用工作区文件改动（共 {len(file_lines)} 个文件）" if file_lines else "应用工作区文件改动",
+                detail="\n\n".join(det_parts),
+                options=[
+                    {"id": "accept", "label": "允许本次", "kind": "allow", "description": "应用本次文件修改"},
+                    {"id": "acceptForSession", "label": "本会话允许", "kind": "allow_session", "description": "本会话后续修改自动放行"},
+                    {"id": "decline", "label": "拒绝", "kind": "deny", "description": "拒绝修改但允许继续对话"},
+                    {"id": "cancel", "label": "拒绝并中止", "kind": "cancel", "description": "拒绝修改并中止本轮"},
+                ],
+            )
+            ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+            dec = "decline" if ans.cancelled else (ans.option_id or "decline")
+            if dec in ("decline", "cancel") and iid:
+                _emit_tl({"op": "tool_update", "id": iid, "status": "denied", "output": "用户拒绝修改"})
+            _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"decision": dec}})
+
         elif method in ("execCommandApproval", "applyPatchApproval"):
-            dec = "approved" if perm in ("full_auto", "accept_edit") else "denied"
-            _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"decision": dec}})
+            if perm == "full_auto" or (method == "applyPatchApproval" and perm == "accept_edit"):
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"decision": "approved_for_session"}})
+                return
+            is_cmd = method == "execCommandApproval"
+            cmd_val = params.get("command")
+            cmd_txt = " ".join(str(x) for x in cmd_val) if isinstance(cmd_val, list) else str(cmd_val or "")
+            reason = str(params.get("reason") or "").strip()
+            files_map = params.get("fileChanges") if isinstance(params.get("fileChanges"), dict) else {}
+            det_parts = []
+            if cmd_txt:
+                det_parts.append(f"命令:\n{cmd_txt}")
+            if files_map:
+                det_parts.append("涉及文件:\n" + "\n".join(str(k) for k in list(files_map.keys())[:20]))
+            if reason:
+                det_parts.append(f"原因: {reason}")
+            req = InteractionRequest(
+                request_id=f"codex_leg_{rid}",
+                kind="approval",
+                employee_name=employee.name,
+                engine="codex",
+                title="命令执行审批" if is_cmd else "补丁修改审批",
+                tool_name="Shell" if is_cmd else "ApplyPatch",
+                summary=(f"执行命令: {cmd_txt[:76]}" if is_cmd and cmd_txt else "应用工作区文件补丁"),
+                detail="\n\n".join(det_parts),
+                options=[
+                    {"id": "approved", "label": "允许本次", "kind": "allow", "description": ""},
+                    {"id": "approved_for_session", "label": "本会话允许", "kind": "allow_session", "description": ""},
+                    {"id": "denied", "label": "拒绝", "kind": "deny", "description": ""},
+                    {"id": "abort", "label": "拒绝并中止", "kind": "cancel", "description": ""},
+                ],
+            )
+            ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+            if ans.cancelled or ans.option_id == "denied":
+                dec_leg: Any = {"denied": {"rejection": "用户拒绝了本次操作"}}
+            elif ans.option_id == "abort":
+                dec_leg = "abort"
+            elif ans.option_id == "approved_for_session":
+                dec_leg = "approved_for_session"
+            else:
+                dec_leg = "approved"
+            _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"decision": dec_leg}})
+
         elif method == "item/permissions/requestApproval":
-            _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"permissions": {}}})
+            requested_perms = params.get("permissions") if isinstance(params.get("permissions"), dict) else {}
+            if perm == "full_auto":
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"permissions": requested_perms, "scope": "session"}})
+                return
+            reason = str(params.get("reason") or "").strip()
+            det = json.dumps(requested_perms, ensure_ascii=False, indent=2)[:1600]
+            if reason:
+                det = f"原因: {reason}\n\n{det}"
+            req = InteractionRequest(
+                request_id=f"codex_perm_{rid}",
+                kind="approval",
+                employee_name=employee.name,
+                engine="codex",
+                title="附加权限申请",
+                tool_name="Permissions",
+                summary="Codex 请求扩展文件系统或网络访问权限",
+                detail=det,
+                options=[
+                    {"id": "turn", "label": "仅本轮允许", "kind": "allow", "description": "仅在本轮内授予所请求的权限"},
+                    {"id": "session", "label": "本会话允许", "kind": "allow_session", "description": "在本会话内持续授予"},
+                    {"id": "deny", "label": "拒绝", "kind": "deny", "description": "不授予附加权限"},
+                ],
+            )
+            ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+            if not ans.cancelled and ans.option_id in ("turn", "session"):
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"permissions": requested_perms, "scope": ans.option_id}})
+            else:
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"permissions": {}, "scope": "turn"}})
+
+        elif method == "item/tool/requestUserInput":
+            qs_norm = _normalize_ask_user_questions(params.get("questions"))
+            q_iid = str(params.get("itemId") or f"codex_q_{rid}")
+            q_first = (qs_norm[0].get("question") or "询问用户") if qs_norm else "询问用户"
+            _emit_tl({
+                "op": "tool_start",
+                "id": q_iid,
+                "name": "request_user_input",
+                "title": f"询问用户  {q_first[:56]}",
+                "detail": "\n".join(str(q.get("question") or "") for q in qs_norm if q.get("question")),
+            })
+            req = InteractionRequest(
+                request_id=f"codex_q_{rid}",
+                kind="question",
+                employee_name=employee.name,
+                engine="codex",
+                title="需要你的回答",
+                tool_name="UserInput",
+                questions=qs_norm,
+            )
+            ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+            if not ans.cancelled and ans.answers:
+                out_answers = {qid: {"answers": list(vals)} for qid, vals in ans.answers.items()}
+                ans_preview = "\n".join(f"• {k}: {v}" for k, v in ans.by_question.items() if v)
+                _emit_tl({"op": "tool_update", "id": q_iid, "status": "done", "output": ans_preview})
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"answers": out_answers}})
+            else:
+                _emit_tl({"op": "tool_update", "id": q_iid, "status": "denied", "output": "用户取消回答"})
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"answers": {}}})
+
+        elif method == "mcpServer/elicitation/request":
+            mode = str(params.get("mode") or "form")
+            srv_name = str(params.get("serverName") or "MCP")
+            msg_txt = str(params.get("message") or f"{srv_name} 请求确认或补充信息").strip()
+            if mode == "url":
+                url_str = str(params.get("url") or "").strip()
+                req = InteractionRequest(
+                    request_id=f"codex_el_{rid}",
+                    kind="approval",
+                    employee_name=employee.name,
+                    engine="codex",
+                    title=f"{srv_name} 授权确认",
+                    tool_name=srv_name,
+                    summary=msg_txt,
+                    detail=url_str,
+                    options=[
+                        {"id": "accept", "label": "同意", "kind": "allow", "description": ""},
+                        {"id": "decline", "label": "拒绝", "kind": "deny", "description": ""},
+                        {"id": "cancel", "label": "取消", "kind": "cancel", "description": ""},
+                    ],
+                )
+                ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                act = "cancel" if ans.cancelled else (ans.option_id if ans.option_id in ("accept", "decline", "cancel") else "decline")
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"action": act}})
+            else:
+                schema = params.get("requestedSchema") if isinstance(params.get("requestedSchema"), dict) else {}
+                props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+                qs_form: list[dict[str, Any]] = []
+                for fname, fdef in props.items():
+                    if not isinstance(fdef, dict):
+                        continue
+                    ftype = str(fdef.get("type") or "string")
+                    ftitle = str(fdef.get("title") or fname)
+                    fdesc = str(fdef.get("description") or "")
+                    opts_f: list[dict[str, str]] = []
+                    if ftype == "boolean":
+                        opts_f = [{"label": "true", "description": "是"}, {"label": "false", "description": "否"}]
+                    elif isinstance(fdef.get("enum"), list):
+                        names = fdef.get("enumNames") if isinstance(fdef.get("enumNames"), list) else []
+                        for idx_e, ev_v in enumerate(fdef["enum"]):
+                            d_e = str(names[idx_e]) if idx_e < len(names) else ""
+                            opts_f.append({"label": str(ev_v), "description": d_e})
+                    elif isinstance(fdef.get("oneOf"), list):
+                        for o1 in fdef["oneOf"]:
+                            if isinstance(o1, dict) and o1.get("const") is not None:
+                                opts_f.append({"label": str(o1["const"]), "description": str(o1.get("title") or "")})
+                    qs_form.append({
+                        "id": str(fname),
+                        "header": f"{srv_name} · {ftitle}",
+                        "question": fdesc or ftitle,
+                        "options": opts_f,
+                        "multi_select": ftype == "array",
+                        "allow_other": not bool(opts_f),
+                    })
+                if not qs_form:
+                    qs_form.append({"id": "value", "header": srv_name, "question": msg_txt, "options": [], "allow_other": True})
+                req = InteractionRequest(
+                    request_id=f"codex_el_{rid}",
+                    kind="question",
+                    employee_name=employee.name,
+                    engine="codex",
+                    title=f"{srv_name} 信息填写",
+                    tool_name=srv_name,
+                    questions=qs_form,
+                )
+                ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                if ans.cancelled or not ans.answers:
+                    _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"action": "decline", "content": None}})
+                else:
+                    content_out: dict[str, Any] = {}
+                    for fname, vals in ans.answers.items():
+                        fdef = props.get(fname) if isinstance(props.get(fname), dict) else {}
+                        ftype = str(fdef.get("type") or "string")
+                        if ftype == "array":
+                            content_out[fname] = list(vals)
+                        elif ftype == "boolean":
+                            content_out[fname] = (vals[0].lower() in ("true", "1", "yes", "是")) if vals else False
+                        elif ftype in ("integer", "number") and vals:
+                            try:
+                                content_out[fname] = int(vals[0]) if ftype == "integer" else float(vals[0])
+                            except ValueError:
+                                content_out[fname] = vals[0]
+                        elif vals:
+                            content_out[fname] = vals[0]
+                    _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"action": "accept", "content": content_out}})
         else:
             _send_raw({
                 "jsonrpc": "2.0",
@@ -2217,74 +4116,252 @@ def _run_codex_app_server(
                     errors.append(str(err["message"]))
                 elif err:
                     errors.append(str(err))
+            _emit_tl({"op": "thinking_done", "id": ""})
             turn_id_ref[0] = ""
             turn_done.set()
         elif method == "error":
             err = params.get("error") or params
             msg = err.get("message") if isinstance(err, dict) else str(err)
-            if msg:
+            if _codex_retry_notice(params, str(msg or "")):
+                on_tool(f"Codex 正在重连 · {msg}" if msg else "Codex 正在重连…")
+            elif msg:
                 errors.append(str(msg))
         elif method == "item/agentMessage/delta":
-            iid = str(params.get("itemId") or "msg_0")
+            iid = str(params.get("itemId") or params.get("item_id") or "msg_0")
+            if iid in async_question_ids:
+                return
             delta = str(params.get("delta") or "")
             if delta:
+                emit_chunk = ""
                 with io_lock:
+                    if iid in flushed_item_texts:
+                        return
                     prev = item_texts.get(iid, "")
-                    add_sep = False
-                    if iid not in item_texts:
-                        ordered_ids.append(iid)
-                        add_sep = len(ordered_ids) > 1
+                    need_sep = (prev == "") and any(v for k, v in item_texts.items() if k != iid)
                     item_texts[iid] = prev + delta
-                if add_sep:
-                    on_delta("\n\n")
-                on_delta(delta)
+                    emit_chunk = ("\n\n" + delta) if need_sep else delta
+                if emit_chunk:
+                    _emit_tl({"op": "text_delta", "id": iid, "delta": delta})
+                    on_delta(emit_chunk)
+        elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+            iid = str(params.get("itemId") or params.get("item_id") or "reason_0")
+            delta = str(params.get("delta") or "")
+            if delta:
+                _emit_tl({"op": "thinking_delta", "id": iid, "delta": delta})
+            on_tool("Codex 推理中…")
         elif method in ("item/started", "item/completed"):
             item = params.get("item")
             if not isinstance(item, dict):
                 return
             itype = str(item.get("type") or "")
-            iid = str(item.get("id") or f"item_{len(ordered_ids)}")
-            if method == "item/started":
+            iid = str(item.get("id") or f"item_{len(item_texts)}")
+            item_meta_cache[iid] = item
+            is_start = method == "item/started"
+            if is_start:
                 active_items.add(iid)
             else:
                 active_items.discard(iid)
             if itype in ("agentMessage", "agent_message"):
+                raw_async_qs = item.get("questions")
+                is_async_q = (
+                    str(item.get("delivery") or "").strip().lower() == "async"
+                    and isinstance(raw_async_qs, list)
+                    and bool(raw_async_qs)
+                )
+                if is_async_q and on_interaction is not None:
+                    if iid not in async_question_ids:
+                        async_question_ids.add(iid)
+                        qs_copy = list(raw_async_qs)
+                        with io_lock:
+                            async_followup_inflight[0] += 1
+
+                        def _run_async_user_input(q_iid: str = iid, raw_qs: list[Any] = qs_copy) -> None:
+                            try:
+                                qs_norm = _normalize_ask_user_questions(raw_qs)
+                                if not qs_norm:
+                                    return
+                                q_first = (qs_norm[0].get("question") or "询问用户") if qs_norm else "询问用户"
+                                _emit_tl({
+                                    "op": "tool_start",
+                                    "id": q_iid,
+                                    "name": "request_user_input",
+                                    "title": f"询问用户  {q_first[:56]}",
+                                    "detail": "\n".join(str(q.get("question") or "") for q in qs_norm if q.get("question")),
+                                })
+                                on_tool(f"询问用户: {q_first[:48]}")
+                                req = InteractionRequest(
+                                    request_id=f"codex_aq_{uuid.uuid4().hex[:8]}",
+                                    kind="question",
+                                    employee_name=employee.name,
+                                    engine="codex",
+                                    title="需要你的回答",
+                                    tool_name="request_user_input_async",
+                                    questions=qs_norm,
+                                )
+                                ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                                if cancel_token.cancelled:
+                                    return
+                                tid = thread_id_ref[0]
+                                if not tid:
+                                    return
+
+                                if ans.cancelled or (not ans.by_question and not ans.answers):
+                                    _emit_tl({"op": "tool_update", "id": q_iid, "status": "denied", "output": "用户取消回答"})
+                                    cur_turn = turn_id_ref[0]
+                                    if cur_turn and not turn_done.is_set():
+                                        _rpc_call(
+                                            "turn/steer",
+                                            {
+                                                "threadId": tid,
+                                                "expectedTurnId": cur_turn,
+                                                "input": [{"type": "text", "text": "用户取消了本次问题回答，请无需继续等待。"}],
+                                            },
+                                            wait_sec=5.0,
+                                        )
+                                    return
+
+                                ans_lines = [f"- {k}: {v}" for k, v in ans.by_question.items() if v]
+                                if not ans_lines:
+                                    ans_lines = [f"- {k}: {', '.join(v)}" for k, v in ans.answers.items() if v]
+                                ans_preview = "\n".join(ans_lines)
+                                _emit_tl({"op": "tool_update", "id": q_iid, "status": "done", "output": ans_preview})
+                                reply_txt = "以下是用户在弹窗中提交的回答，请据此继续处理：\n" + ans_preview
+
+                                # Prefer live turn/steer while Codex is still sleeping/running in the current turn
+                                steered = False
+                                cur_turn = turn_id_ref[0]
+                                if cur_turn and not turn_done.is_set():
+                                    s_ok, _s_resp = _rpc_call(
+                                        "turn/steer",
+                                        {
+                                            "threadId": tid,
+                                            "expectedTurnId": cur_turn,
+                                            "input": [{"type": "text", "text": reply_txt}],
+                                        },
+                                        wait_sec=5.0,
+                                    )
+                                    steered = bool(s_ok)
+
+                                # If the async turn already finished before user submitted, seamlessly start a follow-up turn on the same live thread!
+                                if not steered and not cancel_token.cancelled:
+                                    next_tp = dict(turn_params_template)
+                                    next_tp["threadId"] = tid
+                                    next_tp["input"] = [{"type": "text", "text": reply_txt}]
+                                    turn_status[0] = ""
+                                    turn_done.clear()
+                                    f_ok, f_resp = _rpc_call("turn/start", next_tp, wait_sec=15.0)
+                                    if f_ok:
+                                        tn_o = (f_resp.get("result") or {}).get("turn") or {}
+                                        if isinstance(tn_o, dict) and tn_o.get("id"):
+                                            turn_id_ref[0] = str(tn_o["id"])
+                                    else:
+                                        err_m = str(((f_resp.get("error") or {}).get("message")) or "异步回答续轮失败")
+                                        errors.append(err_m)
+                                        turn_done.set()
+                            finally:
+                                with io_lock:
+                                    async_followup_inflight[0] = max(0, async_followup_inflight[0] - 1)
+
+                        threading.Thread(target=_run_async_user_input, daemon=True).start()
+                    return
+
                 txt = str(item.get("text") or "")
                 emit_chunk = ""
                 with io_lock:
+                    if iid in flushed_item_texts:
+                        return
                     prev = item_texts.get(iid, "")
                     if iid not in item_texts:
-                        ordered_ids.append(iid)
-                    if txt and len(txt) > len(prev) and txt.startswith(prev):
-                        delta = txt[len(prev):]
-                        if prev == "" and len(ordered_ids) > 1:
-                            delta = "\n\n" + delta
-                        emit_chunk = delta
-                        item_texts[iid] = txt
-                    elif txt and not prev:
-                        prefix = "\n\n" if len(ordered_ids) > 1 else ""
-                        emit_chunk = prefix + txt
-                        item_texts[iid] = txt
+                        item_texts[iid] = ""
+                    if txt:
+                        if not prev:
+                            need_sep = any(v for k, v in item_texts.items() if k != iid)
+                            emit_chunk = ("\n\n" + txt) if need_sep else txt
+                            item_texts[iid] = txt
+                        elif len(txt) > len(prev) and txt.startswith(prev):
+                            emit_chunk = txt[len(prev):]
+                            item_texts[iid] = txt
                 if emit_chunk:
+                    _emit_tl({"op": "text_delta", "id": iid, "delta": emit_chunk.lstrip("\n") if not prev else emit_chunk})
                     on_delta(emit_chunk)
             elif itype == "reasoning":
+                if not is_start:
+                    # Emit summary/content fallback if deltas weren't streamed
+                    sum_list = item.get("summary") if isinstance(item.get("summary"), list) else []
+                    cnt_list = item.get("content") if isinstance(item.get("content"), list) else []
+                    r_text = "\n".join(str(x) for x in (sum_list or cnt_list) if x).strip()
+                    if r_text:
+                        _emit_tl({"op": "thinking_delta", "id": f"{iid}_fb", "delta": r_text})
+                    _emit_tl({"op": "thinking_done", "id": iid})
+                    _emit_tl({"op": "thinking_done", "id": f"{iid}_fb"})
                 on_tool("Codex 推理中…")
             elif itype in ("imageGeneration", "image_generation", "image_generation_call"):
                 is_image_task[0] = True
-                on_tool("Codex 图片生成完成" if method == "item/completed" else "Codex 正在生成图片…")
+                if is_start:
+                    _emit_tl({"op": "tool_start", "id": iid, "name": "imageGeneration", "title": "生图  生成图像中", "detail": ""})
+                else:
+                    _emit_tl({"op": "tool_update", "id": iid, "title": "生图  图片生成完成", "status": "done"})
+                on_tool("Codex 图片生成完成" if not is_start else "Codex 正在生成图片…")
             elif itype in ("webSearch", "web_search", "web_search_call"):
+                q = str(item.get("query") or "").strip()
+                title, detail = format_tool_step("webSearch", {"query": q})
+                if is_start:
+                    _emit_tl({"op": "tool_start", "id": iid, "name": "webSearch", "title": title, "detail": detail})
+                else:
+                    _emit_tl({"op": "tool_update", "id": iid, "title": title, "status": "done"})
                 on_tool("Codex 联网搜索中…")
             elif itype in ("commandExecution", "command_execution"):
                 cmd_str = str(item.get("command") or "").strip()
-                if cmd_str:
-                    on_tool(f"执行命令: {cmd_str[:64]}")
+                title, detail = format_tool_step("commandExecution", {"command": cmd_str})
+                if is_start:
+                    _emit_tl({"op": "tool_start", "id": iid, "name": "commandExecution", "title": title, "detail": detail})
+                    if cmd_str:
+                        on_tool(f"执行命令: {cmd_str[:64]}")
+                else:
+                    st_raw = str(item.get("status") or "").lower()
+                    exit_code = item.get("exitCode")
+                    agg_out = str(item.get("aggregatedOutput") or "").strip()
+                    st_final = "error" if (st_raw in ("failed", "declined") or (isinstance(exit_code, int) and exit_code != 0)) else "done"
+                    if st_raw == "declined":
+                        st_final = "denied"
+                    out_preview = agg_out[:1200]
+                    if isinstance(exit_code, int) and exit_code != 0:
+                        out_preview = f"[exit {exit_code}]\n{out_preview}".strip()
+                    _emit_tl({"op": "tool_update", "id": iid, "title": title, "detail": detail, "status": st_final, "output": out_preview})
             elif itype in ("fileChange", "file_change"):
-                on_tool("更新工作区文件")
+                changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+                paths = [str(c.get("path") or "") for c in changes if isinstance(c, dict) and c.get("path")]
+                if paths:
+                    short_first = Path(paths[0]).name or paths[0]
+                    title = f"编辑  {short_first}" + (f" 等 {len(paths)} 个文件" if len(paths) > 1 else "")
+                    detail = "\n".join(paths[:30])
+                else:
+                    title, detail = "编辑  工作区文件", ""
+                if is_start:
+                    _emit_tl({"op": "tool_start", "id": iid, "name": "fileChange", "title": title, "detail": detail})
+                    on_tool(title)
+                else:
+                    st_raw = str(item.get("status") or "").lower()
+                    st_final = "denied" if st_raw == "declined" else ("error" if st_raw == "failed" else "done")
+                    _emit_tl({"op": "tool_update", "id": iid, "title": title, "detail": detail, "status": st_final})
             elif itype in ("mcpToolCall", "mcp_tool_call"):
                 tname = str(item.get("tool") or item.get("name") or "MCP")
-                on_tool(f"调用工具: {tname}")
-        elif method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
-            on_tool("Codex 推理中…")
+                title, detail = format_tool_step(tname, item.get("arguments"))
+                if is_start:
+                    _emit_tl({"op": "tool_start", "id": iid, "name": tname, "title": title, "detail": detail})
+                    on_tool(f"调用工具: {tname}")
+                else:
+                    st_raw = str(item.get("status") or "").lower()
+                    err_o = item.get("error")
+                    res_o = item.get("result")
+                    out_s = _extract_generic_text(err_o if err_o else res_o)
+                    _emit_tl({
+                        "op": "tool_update",
+                        "id": iid,
+                        "title": title,
+                        "status": "error" if (st_raw == "failed" or err_o) else "done",
+                        "output": out_s[:1000],
+                    })
 
     def _read_stdout() -> None:
         assert proc.stdout is not None
@@ -2309,7 +4386,12 @@ def _run_codex_app_server(
                         box.update(msg)
                         ev.set()
                 elif "id" in msg and "method" in msg:
-                    _handle_server_request(msg["id"], str(msg["method"]), msg.get("params") or {})
+                    # Dispatch server requests asynchronously so stdout reading never stalls while a modal is open!
+                    threading.Thread(
+                        target=_handle_server_request,
+                        args=(msg["id"], str(msg["method"]), msg.get("params") or {}),
+                        daemon=True,
+                    ).start()
                 elif "method" in msg:
                     _handle_notification(str(msg["method"]), msg.get("params") or {})
         finally:
@@ -2351,6 +4433,9 @@ def _run_codex_app_server(
         while not stop_watch.wait(1.0):
             if cancel_token.cancelled or turn_done.is_set():
                 return
+            if waiting_interaction[0] > 0 or async_followup_inflight[0] > 0:
+                last_activity[0] = time.monotonic()
+                continue
             lim = tool_grace if (bool(active_items) or is_image_task[0]) else eff_timeout
             if time.monotonic() - last_activity[0] >= lim:
                 timed_out[0] = True
@@ -2363,10 +4448,13 @@ def _run_codex_app_server(
     watch_thread.start()
 
     try:
-        # 1. Initialize handshake
+        # 1. Initialize handshake (declare experimentalApi so item/tool/requestUserInput is enabled)
         ok, _resp = _rpc_call(
             "initialize",
-            {"clientInfo": {"name": "aiteam-workbench", "version": "1.2.0"}},
+            {
+                "clientInfo": {"name": "aiteam-workbench", "version": "1.2.0"},
+                "capabilities": {"experimentalApi": True},
+            },
             wait_sec=10.0,
         )
         if not ok:
@@ -2374,33 +4462,45 @@ def _run_codex_app_server(
         _send_raw({"jsonrpc": "2.0", "method": "initialized"})
 
         # 2. Thread start or resume
-        approval_policy = "never" if perm in ("full_auto", "plan") else "on-request"
+        # Use granular approval policy in full_auto/plan so commands/edits auto-run while
+        # interactive request_user_input & MCP elicitations still pop up to the user!
+        approval_policy: Any = (
+            {"granular": {"mcp_elicitations": True, "rules": False, "sandbox_approval": False}}
+            if perm in ("full_auto", "plan")
+            else "on-request"
+        )
         sandbox_str = "read-only" if perm == "plan" else "workspace-write"
         base_thread_params: dict[str, Any] = {
             "cwd": work_path,
             "approvalPolicy": approval_policy,
             "sandbox": sandbox_str,
         }
+        if perm not in ("full_auto", "plan"):
+            base_thread_params["approvalsReviewer"] = "user"
         if model:
             base_thread_params["model"] = model
 
+        def _start_or_resume_thread(tp: dict[str, Any], do_resume: bool) -> tuple[bool, dict[str, Any]]:
+            if do_resume and session_id:
+                res_params = {**tp, "threadId": session_id, "excludeTurns": True}
+                ok_r, r_r = _rpc_call("thread/resume", res_params, wait_sec=15.0)
+                if ok_r and isinstance((r_r.get("result") or {}).get("thread"), dict):
+                    return True, r_r
+            return _rpc_call("thread/start", tp, wait_sec=15.0)
+
         active_prompt = prompt
-        if use_resume and session_id:
-            res_params = {**base_thread_params, "threadId": session_id, "excludeTurns": True}
-            ok, resp = _rpc_call("thread/resume", res_params, wait_sec=15.0)
-            if ok and isinstance((resp.get("result") or {}).get("thread"), dict):
-                thread_id_ref[0] = str(resp["result"]["thread"].get("id") or session_id)
-            else:
-                active_prompt = fallback_prompt or prompt
-                ok, resp = _rpc_call("thread/start", base_thread_params, wait_sec=15.0)
-                if not ok:
-                    return None
-                thread_id_ref[0] = str(((resp.get("result") or {}).get("thread") or {}).get("id") or "")
-        else:
-            ok, resp = _rpc_call("thread/start", base_thread_params, wait_sec=15.0)
-            if not ok:
-                return None
-            thread_id_ref[0] = str(((resp.get("result") or {}).get("thread") or {}).get("id") or "")
+        ok, resp = _start_or_resume_thread(base_thread_params, bool(use_resume and session_id))
+        if not ok and isinstance(approval_policy, dict):
+            # Compatibility fallback for older codex builds without granular approvalPolicy
+            approval_policy = "never"
+            base_thread_params["approvalPolicy"] = approval_policy
+            ok, resp = _start_or_resume_thread(base_thread_params, bool(use_resume and session_id))
+        if not ok:
+            return None
+        th_res = (resp.get("result") or {}).get("thread") or {}
+        if use_resume and session_id and str(th_res.get("id") or "") != session_id:
+            active_prompt = fallback_prompt or prompt
+        thread_id_ref[0] = str(th_res.get("id") or (session_id if use_resume else ""))
 
         if not thread_id_ref[0]:
             return None
@@ -2415,10 +4515,15 @@ def _run_codex_app_server(
             "cwd": work_path,
             "approvalPolicy": approval_policy,
         }
+        if perm not in ("full_auto", "plan"):
+            turn_params["approvalsReviewer"] = "user"
         if model:
             turn_params["model"] = model
         if effort:
             turn_params["effort"] = effort
+        # Override only this turn, including on resumed/imported threads. RPC needs the wire ID.
+        if employee.codex_speed:
+            turn_params["serviceTierForTurn"] = "priority" if employee.codex_speed == "fast" else "default"
         if perm == "plan":
             turn_params["sandboxPolicy"] = {"type": "readOnly", "networkAccess": False}
         elif extra_dirs:
@@ -2431,6 +4536,9 @@ def _run_codex_app_server(
                 "writableRoots": roots,
                 "networkAccess": True,
             }
+
+        turn_params_template.clear()
+        turn_params_template.update({k: v for k, v in turn_params.items() if k != "input"})
 
         ok, resp = _rpc_call("turn/start", turn_params, wait_sec=15.0)
         if not ok:
@@ -2465,10 +4573,12 @@ def _run_codex_app_server(
                 if s_ok:
                     snippet = " ".join(steer_txt.splitlines()).strip()[:48]
                     with io_lock:
-                        prev_txt = "\n\n".join(item_texts[k] for k in ordered_ids if item_texts.get(k)).strip()
+                        prev_txt = "\n\n".join(v for v in item_texts.values() if v).strip()
                         if on_turn_split is not None:
+                            for k, v in item_texts.items():
+                                if v:
+                                    flushed_item_texts[k] = v
                             item_texts.clear()
-                            ordered_ids.clear()
                     if on_turn_split is not None:
                         on_turn_split(prev_txt, tid, f"{time.monotonic() - started_at:.1f}s")
                     on_tool(f"⚡ Codex 已实时接收插话: {snippet}")
@@ -2476,10 +4586,15 @@ def _run_codex_app_server(
 
             live_handle.attach(_do_codex_steer, mode_label="codex_steer")
 
-        # 5. Wait for turn completion
-        while not turn_done.wait(0.25):
+        # 5. Wait for turn completion (keep alive while any async question modal / follow-up turn is in flight!)
+        while True:
             if cancel_token.cancelled:
                 break
+            with io_lock:
+                in_flight = async_followup_inflight[0]
+            if turn_done.is_set() and waiting_interaction[0] <= 0 and in_flight <= 0:
+                break
+            turn_done.wait(0.25)
     finally:
         stop_watch.set()
         _close_stdin()
@@ -2494,7 +4609,7 @@ def _run_codex_app_server(
         watch_thread.join(timeout=1)
 
     elapsed = f"{time.monotonic() - started_at:.1f}s"
-    full_text = "\n\n".join(item_texts[k] for k in ordered_ids if item_texts.get(k)).strip()
+    full_text = "\n\n".join(v for v in item_texts.values() if v).strip()
     if cancel_token.cancelled:
         return ExecutionResult(text=full_text, session_id=thread_id_ref[0], meta=elapsed, stopped=True)
     if timed_out[0]:
@@ -2505,8 +4620,11 @@ def _run_codex_app_server(
             meta=elapsed,
             error=f"Codex 无新输出超时（连续 {lim_shown}s 无进展；可在「设置 → 超时(秒)」设为 0 取消限时）",
         )
-    if errors or turn_status[0] == "failed":
-        err = "\n".join(errors) or "".join(stderr_chunks).strip() or "Codex 执行失败"
+    if turn_status[0] == "interrupted":
+        return ExecutionResult(text=full_text, session_id=thread_id_ref[0], meta=elapsed, stopped=True)
+    if turn_status[0] != "completed":
+        fallback_error = "Codex 执行失败" if turn_status[0] == "failed" else "Codex 连接已关闭，本轮未收到完成事件"
+        err = (errors[-1] if errors else "") or "".join(stderr_chunks).strip() or fallback_error
         return ExecutionResult(text=full_text, session_id=thread_id_ref[0], meta=elapsed, error=err)
     return ExecutionResult(text=full_text, session_id=thread_id_ref[0], meta=elapsed)
 
@@ -2529,20 +4647,32 @@ def _run_codex(
     image_paths: list[str] | None = None,
     live_handle: LiveTurnHandle | None = None,
     on_turn_split: Callable[[str, str, str], None] | None = None,
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
 ) -> ExecutionResult:
-    # Prefer native `codex app-server --stdio` for true `turn/steer` live steering & token deltas
-    # when no custom `codex exec`-only CLI flags were configured.
+    # The chat picker can be changed while the app server is starting.
+    employee = replace(employee)
+    # exec resume keeps the thread's saved tier even with -c service_tier (CLI 0.177.1).
+    # Resume never takes the custom new-thread flags. Use a per-turn override on that thread.
     has_custom_exec_args = bool(_split_extra_args(cfg.extra_args) or _split_extra_args(employee.extra_args))
-    if not has_custom_exec_args:
+    override_resume = bool(use_resume and session_id and employee.codex_speed)
+    if not has_custom_exec_args or override_resume:
         app_res = _run_codex_app_server(
             exe, employee, cfg, prompt, cwd, extra_dirs, session_id, use_resume,
             timeout, cancel_token, on_delta, on_tool,
             extra_env=extra_env, fallback_prompt=fallback_prompt,
             image_paths=image_paths, live_handle=live_handle,
             on_turn_split=on_turn_split,
+            on_timeline=on_timeline, on_interaction=on_interaction,
         )
         if app_res is not None:
             return app_res
+        if cancel_token.cancelled:
+            return ExecutionResult(text="", session_id=session_id, stopped=True)
+        if override_resume:
+            on_tool("Codex 原生续聊不可用，按所选速度携带群聊上下文新建会话")
+            prompt = fallback_prompt or prompt
+            session_id = ""
 
     model = (employee.model or cfg.default_model).strip()
     effort = (employee.reasoning_effort or "").strip()
@@ -2563,7 +4693,6 @@ def _run_codex(
             args.extend(["-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"'])
         for img in valid_imgs:
             args.extend(["-i", img])
-        args.extend(["--", session_id, "-"])
     else:
         args = ["exec", "--skip-git-repo-check", "--json"]
         if cwd and os.path.isdir(cwd):
@@ -2585,20 +4714,25 @@ def _run_codex(
             args.append("--approve-for-me")
         args.extend(_split_extra_args(cfg.extra_args))
         args.extend(_split_extra_args(employee.extra_args))
-        args.extend(["--", "-"])
+
+    if employee.codex_speed:
+        args.extend(["-c", f'service_tier="{employee.codex_speed}"'])
+    args.extend(["--", session_id, "-"] if use_resume and session_id else ["--", "-"])
 
     cmd = _wrap_command(exe, args)
     item_texts: dict[str, str] = {}
-    ordered_ids: list[str] = []
     plain_chunks: list[str] = []
     new_session = session_id
     errors: list[str] = []
+    turn_started = False
+    turn_status = ""
+    saw_retry = False
     active_items: set[str] = set()
     is_image_task = [bool(valid_imgs) or bool(_IMAGEGEN_HINT_RE.search(prompt or ""))]
     started_at = time.monotonic()
 
     def handle_line(line: str) -> None:
-        nonlocal new_session
+        nonlocal new_session, turn_started, turn_status, saw_retry
         try:
             ev = json.loads(line)
         except json.JSONDecodeError:
@@ -2613,17 +4747,29 @@ def _run_codex(
             new_session = str(ev["thread_id"])
             return
         if ev_type == "turn.started":
+            turn_started = True
             on_tool("Codex 思考与规划中…")
+            return
+        if ev_type == "turn.completed":
+            turn_status = "completed"
             return
         if ev_type in ("error", "turn.failed"):
             msg = ev.get("message") or (ev.get("error") or {}).get("message") or str(ev)
-            errors.append(str(msg))
+            if ev_type == "error" and _codex_retry_notice(ev, str(msg)):
+                saw_retry = True
+                on_tool(f"Codex 正在重连 · {msg}")
+            else:
+                errors.append(str(msg))
+                if ev_type == "turn.failed":
+                    turn_status = "failed"
             return
 
         item = ev.get("item")
         if isinstance(item, dict):
             itype = str(item.get("type") or "")
-            iid = str(item.get("id") or f"item_{len(ordered_ids)}")
+            if itype == "error" and "service tier" in str(item.get("message", "")).lower():
+                on_tool(f"Codex 速度提示 · {item['message']}")
+            iid = str(item.get("id") or f"item_{len(item_texts)}")
             if ev_type == "item.started":
                 active_items.add(iid)
             elif ev_type == "item.completed":
@@ -2632,31 +4778,66 @@ def _run_codex(
                 txt = str(item.get("text") or "")
                 prev = item_texts.get(iid, "")
                 if iid not in item_texts:
-                    ordered_ids.append(iid)
-                if len(txt) > len(prev) and txt.startswith(prev):
-                    delta = txt[len(prev):]
-                    if prev == "" and len(ordered_ids) > 1:
-                        delta = "\n\n" + delta
-                    on_delta(delta)
-                elif txt and txt != prev:
-                    prefix = "\n\n" if (prev == "" and len(ordered_ids) > 1) else ""
-                    on_delta(prefix + txt)
-                item_texts[iid] = txt
+                    item_texts[iid] = ""
+                if txt:
+                    if not prev:
+                        need_sep = any(v for k, v in item_texts.items() if k != iid)
+                        if on_timeline is not None:
+                            on_timeline({"op": "text_delta", "id": iid, "delta": txt})
+                        on_delta(("\n\n" + txt) if need_sep else txt)
+                        item_texts[iid] = txt
+                    elif len(txt) > len(prev) and txt.startswith(prev):
+                        if on_timeline is not None:
+                            on_timeline({"op": "text_delta", "id": iid, "delta": txt[len(prev):]})
+                        on_delta(txt[len(prev):])
+                        item_texts[iid] = txt
             elif itype == "reasoning":
+                r_txt = str(item.get("text") or "").strip()
+                if r_txt and on_timeline is not None:
+                    on_timeline({"op": "thinking_delta", "id": iid, "delta": r_txt})
+                    if ev_type == "item.completed":
+                        on_timeline({"op": "thinking_done", "id": iid})
                 on_tool("Codex 推理中…")
             elif itype in ("image_generation", "image_generation_call"):
                 is_image_task[0] = True
+                if on_timeline is not None:
+                    if ev_type == "item.completed":
+                        on_timeline({"op": "tool_update", "id": iid, "title": "生图  图片生成完成", "status": "done"})
+                    else:
+                        on_timeline({"op": "tool_start", "id": iid, "name": "image_generation", "title": "生图  生成图像中", "detail": ""})
                 on_tool("Codex 图片生成完成" if ev_type == "item.completed" else "Codex 正在生成图片…")
             elif itype in ("web_search", "web_search_call"):
+                if on_timeline is not None:
+                    if ev_type == "item.completed":
+                        on_timeline({"op": "tool_update", "id": iid, "status": "done"})
+                    else:
+                        on_timeline({"op": "tool_start", "id": iid, "name": "web_search", "title": "搜索  联网检索中", "detail": ""})
                 on_tool("Codex 联网搜索中…")
             elif itype == "command_execution":
                 cmd_str = str(item.get("command") or "").strip()
+                title, detail = format_tool_step("command_execution", {"command": cmd_str})
+                if on_timeline is not None:
+                    if ev_type == "item.completed":
+                        out_s = str(item.get("aggregated_output") or "").strip()[:1200]
+                        on_timeline({"op": "tool_update", "id": iid, "title": title, "status": "done", "output": out_s})
+                    else:
+                        on_timeline({"op": "tool_start", "id": iid, "name": "command_execution", "title": title, "detail": detail})
                 if cmd_str:
                     on_tool(f"执行命令: {cmd_str[:64]}")
             elif itype == "file_change":
+                if on_timeline is not None:
+                    if ev_type == "item.completed":
+                        on_timeline({"op": "tool_update", "id": iid, "status": "done"})
+                    else:
+                        on_timeline({"op": "tool_start", "id": iid, "name": "file_change", "title": "编辑  工作区文件", "detail": ""})
                 on_tool("更新工作区文件")
             elif itype == "mcp_tool_call":
                 tname = str(item.get("tool") or item.get("name") or "MCP")
+                if on_timeline is not None:
+                    if ev_type == "item.completed":
+                        on_timeline({"op": "tool_update", "id": iid, "status": "done"})
+                    else:
+                        on_timeline({"op": "tool_start", "id": iid, "name": tname, "title": tname, "detail": ""})
                 on_tool(f"调用工具: {tname}")
 
     # Image generation & long Codex tool calls emit zero stdout lines for 3-6+ minutes while working.
@@ -2670,7 +4851,7 @@ def _run_codex(
         tool_idle_limit=tool_grace,
     )
     elapsed = f"{time.monotonic() - started_at:.1f}s"
-    full_text = "\n\n".join(item_texts[k] for k in ordered_ids if item_texts.get(k)).strip()
+    full_text = "\n\n".join(v for v in item_texts.values() if v).strip()
     if not full_text and plain_chunks:
         full_text = "".join(plain_chunks).strip()
 
@@ -2684,14 +4865,18 @@ def _run_codex(
             meta=elapsed,
             error=f"Codex 无新输出超时（连续 {lim_shown}s 无进展；若批量生图耗时更长，可在「设置 → 超时(秒)」设为 0 取消限时）",
         )
-    if code != 0 or errors:
-        if use_resume and session_id and not full_text:
+    missing_completion = saw_retry and not turn_status
+    if code != 0 or turn_status == "failed" or missing_completion or (errors and turn_status != "completed"):
+        if use_resume and session_id and not full_text and not (turn_started or turn_status or saw_retry):
             return _run_codex(
                 exe, employee, cfg, fallback_prompt or prompt, cwd, extra_dirs, "", False,
                 timeout, cancel_token, on_delta, on_tool,
                 extra_env=extra_env, image_paths=image_paths,
+                on_timeline=on_timeline, on_interaction=on_interaction,
             )
-        err = "\n".join(errors) or stderr_text or f"Codex 退出码 {code}"
+        err = (errors[-1] if errors else "") or stderr_text
+        if not err:
+            err = "Codex 连接已关闭，本轮未收到完成事件" if missing_completion else f"Codex 退出码 {code}"
         return ExecutionResult(text=full_text, session_id=new_session, meta=elapsed, error=err)
 
     return ExecutionResult(text=full_text, session_id=new_session, meta=elapsed)
@@ -2871,6 +5056,8 @@ def _run_antigravity_acp(
     image_paths: list[str] | None = None,
     live_handle: LiveTurnHandle | None = None,
     on_turn_split: Callable[[str, str, str], None] | None = None,
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
 ) -> ExecutionResult | None:
     """Run Antigravity via `agy acp` (Agent Client Protocol JSON-RPC 2.0 over stdio).
 
@@ -2885,7 +5072,7 @@ def _run_antigravity_acp(
     model = (employee.model or cfg.default_model).strip()
     effort = (employee.reasoning_effort or "").strip().lower()
     perm = (employee.permission_mode or cfg.permission_mode or "full_auto").strip()
-    work_path = cwd if cwd and os.path.isdir(cwd) else os.getcwd()
+    work_path = _validate_workdir(cwd)
 
     args = ["acp"]
     if perm == "full_auto":
@@ -2940,6 +5127,13 @@ def _run_antigravity_acp(
     active_tools: set[str] = set()
     seen_tools: set[str] = set()
     had_tool_or_bg = [False]
+    waiting_interaction = [0]
+    th_seq = [0]
+    in_thought = [False]
+
+    def _emit_tl(ev_obj: dict[str, Any]) -> None:
+        if on_timeline is not None:
+            on_timeline(ev_obj)
 
     def _send_raw(obj: dict[str, Any]) -> bool:
         with io_lock:
@@ -3004,11 +5198,67 @@ def _run_antigravity_acp(
             opts = params.get("options") if isinstance(params.get("options"), list) else []
             tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
             act_lbl = str(tc.get("name") or tc.get("title") or "tool").strip()
+            t_params = tc.get("args") if isinstance(tc.get("args"), dict) else (
+                tc.get("rawInput") if isinstance(tc.get("rawInput"), dict) else {}
+            )
+            tcid = str(tc.get("toolCallId") or "")
             if perm == "full_auto":
                 chosen = next(
                     (o.get("optionId") for o in opts if isinstance(o, dict) and "allow" in str(o.get("kind", "")).lower()),
                     None,
                 )
+            elif on_interaction is not None:
+                step_title, step_detail = format_tool_step(act_lbl, t_params, str(tc.get("title") or ""))
+                dlg_opts: list[dict[str, Any]] = []
+                for o in opts:
+                    if not isinstance(o, dict) or not o.get("optionId"):
+                        continue
+                    oid = str(o["optionId"])
+                    okind_raw = str(o.get("kind") or "").lower()
+                    oname = str(o.get("name") or o.get("label") or oid)
+                    if "always" in okind_raw or "session" in okind_raw:
+                        okind = "allow_session"
+                    elif "allow" in okind_raw:
+                        okind = "allow"
+                    elif "reject" in okind_raw or "deny" in okind_raw:
+                        okind = "deny"
+                    else:
+                        okind = "allow"
+                    dlg_opts.append({
+                        "id": oid,
+                        "label": oname,
+                        "kind": okind,
+                        "description": str(o.get("description") or ""),
+                    })
+                if not dlg_opts:
+                    dlg_opts = [
+                        {"id": "allow", "label": "允许本次", "kind": "allow", "description": ""},
+                        {"id": "reject", "label": "拒绝", "kind": "deny", "description": ""},
+                    ]
+                req = InteractionRequest(
+                    request_id=f"agy_perm_{rid}",
+                    kind="approval",
+                    employee_name=employee.name,
+                    engine="antigravity",
+                    title="请求执行权限",
+                    tool_name=act_lbl,
+                    summary=step_title,
+                    detail=step_detail,
+                    options=dlg_opts,
+                )
+                ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                if ans.cancelled:
+                    chosen = next(
+                        (o.get("optionId") for o in opts if isinstance(o, dict) and "reject" in str(o.get("kind", "")).lower()),
+                        None,
+                    )
+                    if tcid:
+                        _emit_tl({"op": "tool_update", "id": tcid, "status": "denied", "output": "用户拒绝执行"})
+                else:
+                    chosen = ans.option_id or None
+                    if ans.kind in ("deny", "cancel"):
+                        if tcid:
+                            _emit_tl({"op": "tool_update", "id": tcid, "status": "denied", "output": "用户拒绝执行"})
             else:
                 if act_lbl:
                     with state_lock:
@@ -3030,6 +5280,169 @@ def _run_antigravity_acp(
                     "id": rid,
                     "result": {"outcome": {"outcome": "cancelled"}},
                 })
+        elif method in ("session/request_user_input", "elicitation/create"):
+            tcid = str(params.get("toolCallId") or "")
+            mode = str(params.get("mode") or "form").strip().lower()
+            if method == "elicitation/create" and mode == "url":
+                url_str = str(params.get("url") or "").strip()
+                msg_txt = str(params.get("message") or "Antigravity 请求外部链接确认").strip()
+                req = InteractionRequest(
+                    request_id=f"agy_url_{rid}",
+                    kind="approval",
+                    employee_name=employee.name,
+                    engine="antigravity",
+                    title="外部授权确认",
+                    tool_name="Elicitation",
+                    summary=msg_txt,
+                    detail=url_str,
+                    options=[
+                        {"id": "accept", "label": "同意", "kind": "allow", "description": ""},
+                        {"id": "decline", "label": "拒绝", "kind": "deny", "description": ""},
+                        {"id": "cancel", "label": "取消", "kind": "cancel", "description": ""},
+                    ],
+                )
+                ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+                act = "cancel" if ans.cancelled else (ans.option_id if ans.option_id in ("accept", "decline", "cancel") else "decline")
+                _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"action": act}})
+                return
+
+            qs_raw = params.get("questions")
+            schema = params.get("requestedSchema") if isinstance(params.get("requestedSchema"), dict) else {}
+            props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+            label_to_val_map: dict[str, dict[str, Any]] = {}
+            other_key_map: dict[str, str] = {}
+            field_types: dict[str, str] = {}
+
+            if isinstance(qs_raw, list) and qs_raw:
+                qs_norm = _normalize_ask_user_questions(qs_raw)
+            elif props:
+                # Pair companion `*_other` fields (e.g. `q1` + `q1_other`) used by Antigravity `ask_question`
+                other_set: set[str] = set()
+                for k in props.keys():
+                    if isinstance(k, str) and k.endswith("_other") and k[:-6] in props:
+                        other_key_map[k[:-6]] = k
+                        other_set.add(k)
+                qs_norm = []
+                q_num = 0
+                for fname, fdef in props.items():
+                    if not isinstance(fname, str) or fname in other_set or not isinstance(fdef, dict):
+                        continue
+                    q_num += 1
+                    ftype = str(fdef.get("type") or "string")
+                    field_types[fname] = ftype
+                    q_title = str(fdef.get("title") or fdef.get("description") or fname).strip()
+                    opts_q: list[dict[str, str]] = []
+                    l2v: dict[str, Any] = {}
+                    multi = ftype == "array"
+
+                    def _collect_choices(src: dict[str, Any]) -> None:
+                        for key_choice in ("oneOf", "anyOf"):
+                            arr = src.get(key_choice)
+                            if isinstance(arr, list) and arr:
+                                for item_c in arr:
+                                    if isinstance(item_c, dict) and item_c.get("const") is not None:
+                                        lbl_c = str(item_c.get("title") or item_c.get("const")).strip()
+                                        desc_c = str(item_c.get("description") or "").strip()
+                                        opts_q.append({"label": lbl_c, "description": desc_c})
+                                        l2v[lbl_c] = item_c["const"]
+                                return
+                        if isinstance(src.get("enum"), list) and src["enum"]:
+                            names = src.get("enumNames") if isinstance(src.get("enumNames"), list) else []
+                            for idx_e, ev_v in enumerate(src["enum"]):
+                                lbl_e = str(names[idx_e]).strip() if idx_e < len(names) and names[idx_e] else str(ev_v)
+                                opts_q.append({"label": lbl_e, "description": ""})
+                                l2v[lbl_e] = ev_v
+
+                    if multi and isinstance(fdef.get("items"), dict):
+                        _collect_choices(fdef["items"])
+                    elif ftype == "boolean":
+                        opts_q = [{"label": "是", "description": ""}, {"label": "否", "description": ""}]
+                        l2v = {"是": True, "否": False}
+                    else:
+                        _collect_choices(fdef)
+
+                    label_to_val_map[fname] = l2v
+                    hdr_lbl = f"问题 {q_num}" if (fname.startswith("q") and fname[1:].isdigit()) else q_title[:28]
+                    qs_norm.append({
+                        "id": fname,
+                        "header": hdr_lbl,
+                        "question": q_title,
+                        "options": opts_q,
+                        "multi_select": multi,
+                        "allow_other": (fname in other_key_map) or (not opts_q),
+                    })
+                if not qs_norm:
+                    msg_q = str(params.get("message") or params.get("prompt") or "请提供你的回答").strip()
+                    qs_norm = [{"id": "answer", "header": "Antigravity 询问", "question": msg_q, "options": [], "allow_other": True}]
+            else:
+                msg_q = str(params.get("message") or params.get("prompt") or "请提供你的回答").strip()
+                qs_norm = [{"id": "answer", "header": "Antigravity 询问", "question": msg_q, "options": [], "allow_other": True}]
+
+            req = InteractionRequest(
+                request_id=f"agy_q_{rid}",
+                kind="question",
+                employee_name=employee.name,
+                engine="antigravity",
+                title="需要你的回答",
+                tool_name="ask_question",
+                questions=qs_norm,
+            )
+            ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+            if ans.cancelled or not ans.answers:
+                if tcid:
+                    _emit_tl({"op": "tool_update", "id": tcid, "status": "denied", "output": "用户取消回答"})
+                if method == "elicitation/create":
+                    _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"action": "cancel"}})
+                else:
+                    _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"action": "cancel", "answers": {}}})
+            else:
+                content_out: dict[str, Any] = {}
+                for fname, vals in ans.answers.items():
+                    if not vals:
+                        continue
+                    l2v = label_to_val_map.get(fname) or {}
+                    other_k = other_key_map.get(fname)
+                    ftype = field_types.get(fname, "string")
+                    if ftype == "array":
+                        matched = [l2v[v] for v in vals if v in l2v]
+                        custom = [v for v in vals if v not in l2v]
+                        if matched:
+                            content_out[fname] = matched
+                        if custom:
+                            if other_k:
+                                content_out[other_k] = ", ".join(custom)
+                            else:
+                                content_out.setdefault(fname, []).extend(custom)
+                    else:
+                        v0 = vals[0]
+                        if v0 in l2v:
+                            content_out[fname] = l2v[v0]
+                        elif other_k:
+                            content_out[other_k] = v0
+                        elif ftype == "boolean":
+                            content_out[fname] = v0.lower() in ("true", "1", "yes", "是")
+                        elif ftype in ("integer", "number"):
+                            try:
+                                content_out[fname] = int(v0) if ftype == "integer" else float(v0)
+                            except ValueError:
+                                content_out[fname] = v0
+                        else:
+                            content_out[fname] = v0
+                ans_preview = "\n".join(f"• {k}: {v}" for k, v in ans.by_question.items() if v)
+                if tcid and ans_preview:
+                    _emit_tl({"op": "tool_update", "id": tcid, "status": "done", "output": ans_preview})
+                if method == "elicitation/create":
+                    _send_raw({"jsonrpc": "2.0", "id": rid, "result": {"action": "accept", "content": content_out}})
+                else:
+                    _send_raw({
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {
+                            "action": "accept",
+                            "answers": {k: {"answers": list(v)} for k, v in ans.answers.items()},
+                            "content": content_out,
+                        },
+                    })
         else:
             _send_raw({
                 "jsonrpc": "2.0",
@@ -3049,6 +5462,9 @@ def _run_antigravity_acp(
             if isinstance(content, dict) and content.get("type", "text") == "text":
                 delta = content.get("text")
                 if isinstance(delta, str) and delta:
+                    if in_thought[0]:
+                        in_thought[0] = False
+                        _emit_tl({"op": "thinking_done", "id": f"agy_th_{th_seq[0]}"})
                     emit = delta
                     with state_lock:
                         if not collected:
@@ -3056,10 +5472,25 @@ def _run_antigravity_acp(
                         if emit:
                             collected.append(emit)
                     if emit:
+                        _emit_tl({"op": "text_delta", "id": f"agy_txt_{active_prompt_id[0]}", "delta": emit})
                         on_delta(emit)
         elif ut == "agent_thought_chunk":
+            content = upd.get("content")
+            t_delta = ""
+            if isinstance(content, dict) and isinstance(content.get("text"), str):
+                t_delta = content["text"]
+            elif isinstance(upd.get("text"), str):
+                t_delta = upd["text"]
+            if t_delta:
+                if not in_thought[0]:
+                    th_seq[0] += 1
+                    in_thought[0] = True
+                _emit_tl({"op": "thinking_delta", "id": f"agy_th_{th_seq[0]}", "delta": t_delta})
             on_tool("Antigravity 思考中…")
         elif ut in ("tool_call", "tool_call_update"):
+            if in_thought[0]:
+                in_thought[0] = False
+                _emit_tl({"op": "thinking_done", "id": f"agy_th_{th_seq[0]}"})
             had_tool_or_bg[0] = True
             tcid = str(upd.get("toolCallId") or upd.get("name") or "tool")
             st = str(upd.get("status") or "").lower()
@@ -3077,8 +5508,17 @@ def _run_antigravity_acp(
                 upd.get("rawInput") if isinstance(upd.get("rawInput"), dict) else {}
             )
             title = str(upd.get("title") or "")
+            step_title, step_detail = format_tool_step(tool_name, t_params, title)
             if ut == "tool_call" or first_seen:
+                _emit_tl({"op": "tool_start", "id": tcid, "name": tool_name, "title": step_title, "detail": step_detail})
                 on_tool(_format_agy_tool_label(tool_name, t_params, title))
+            if is_terminal:
+                out_raw = upd.get("error") if st in ("failed", "error") else (upd.get("rawOutput") or upd.get("content"))
+                out_s = _extract_generic_text(out_raw) if out_raw is not None else ""
+                st_norm = "error" if st in ("failed", "error") else ("denied" if st in ("cancelled", "canceled") else "done")
+                _emit_tl({"op": "tool_update", "id": tcid, "title": step_title, "detail": step_detail, "status": st_norm, "output": out_s[:1000]})
+            elif step_detail:
+                _emit_tl({"op": "tool_update", "id": tcid, "title": step_title, "detail": step_detail, "status": "running"})
             if st in ("failed", "error"):
                 raw_err = upd.get("error") or upd.get("rawOutput")
                 if isinstance(raw_err, dict):
@@ -3144,7 +5584,11 @@ def _run_antigravity_acp(
                     if split_payload is not None and on_turn_split is not None:
                         on_turn_split(*split_payload)
                 elif "id" in msg and "method" in msg:
-                    _handle_server_request(msg["id"], str(msg["method"]), msg.get("params") or {})
+                    threading.Thread(
+                        target=_handle_server_request,
+                        args=(msg["id"], str(msg["method"]), msg.get("params") or {}),
+                        daemon=True,
+                    ).start()
                 elif "method" in msg:
                     _handle_notification(str(msg["method"]), msg.get("params") or {})
         finally:
@@ -3185,6 +5629,9 @@ def _run_antigravity_acp(
         while not stop_watch.wait(1.0):
             if cancel_token.cancelled or turn_done.is_set():
                 return
+            if waiting_interaction[0] > 0:
+                last_activity[0] = time.monotonic()
+                continue
             with state_lock:
                 busy_tool = bool(active_tools) or had_tool_or_bg[0]
             lim = tool_grace if busy_tool else idle_limit
@@ -3199,12 +5646,14 @@ def _run_antigravity_acp(
     watch_thread.start()
 
     try:
-        # 1. ACP initialize handshake
+        # 1. ACP initialize handshake (advertise form/url elicitation so `ask_question` pops up natively!)
         ok, _init_resp = _rpc_call(
             "initialize",
             {
                 "protocolVersion": 1,
-                "clientCapabilities": {},
+                "clientCapabilities": {
+                    "elicitation": {"form": {}, "url": {}},
+                },
                 "clientInfo": {"name": "ai-employee-group", "version": "1.0.0"},
             },
             wait_sec=12.0,
@@ -3282,7 +5731,9 @@ def _run_antigravity_acp(
             target_mode = "accept-edits"
         elif perm == "plan":
             target_mode = "plan"
-        elif perm != "full_auto" and "auto" in mode_choices:
+        elif perm == "default":
+            target_mode = "default"
+        elif perm == "full_auto" and "auto" in mode_choices:
             target_mode = "auto"
         if target_mode and (not mode_choices or target_mode in mode_choices):
             _rpc_call("session/set_config_option", {"sessionId": sid, "configId": "mode", "value": target_mode}, wait_sec=8.0)
@@ -3414,6 +5865,8 @@ def _run_antigravity(
     live_handle: LiveTurnHandle | None = None,
     use_stream_input: bool = True,
     on_turn_split: Callable[[str, str, str], None] | None = None,
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
 ) -> ExecutionResult:
     if cfg.backend == "sdk":
         return _run_antigravity_sdk(employee, prompt, cancel_token, on_delta, on_tool)
@@ -3427,6 +5880,7 @@ def _run_antigravity(
             extra_env=extra_env, fallback_prompt=fallback_prompt,
             image_paths=image_paths, live_handle=live_handle,
             on_turn_split=on_turn_split,
+            on_timeline=on_timeline, on_interaction=on_interaction,
         )
         if acp_res is not None:
             return acp_res
@@ -3441,8 +5895,6 @@ def _run_antigravity(
         "请阅读标准输入中的对话上下文与需求，直接给出回复。" if send_via_stdin else prompt,
         "--output-format",
         "stream-json",
-        "--print-timeout",
-        "0s",
     ]
     model = (employee.model or cfg.default_model).strip()
     if model:
@@ -3517,23 +5969,36 @@ def _run_antigravity(
             tool_info = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
 
             if su.get("thought_delta") or "think" in st_type or "thought" in st_type:
+                th_d = str(su.get("thought_delta") or "")
+                if th_d and on_timeline is not None:
+                    on_timeline({"op": "thinking_delta", "id": "agy_leg_th", "delta": th_d})
                 on_tool("Antigravity 思考中…")
             if st_type == "agent_response":
                 delta_txt = su.get("text_delta")
                 if isinstance(delta_txt, str) and delta_txt:
                     collected.append(delta_txt)
+                    if on_timeline is not None:
+                        on_timeline({"op": "text_delta", "id": "agy_leg_txt", "delta": delta_txt})
                     on_delta(delta_txt)
                     streamed_any = True
             elif st_type not in ("", "user_input"):
                 had_tool_or_bg[0] = True
                 sid = str(su.get("step_index") if su.get("step_index") is not None else (su.get("id") or st_type))
-                if st_state in ("DONE", "COMPLETED", "ERROR", "FAILED", "CANCELED", "CANCELLED"):
+                done_state = st_state in ("DONE", "COMPLETED", "ERROR", "FAILED", "CANCELED", "CANCELLED")
+                if done_state:
                     active_steps.discard(sid)
                 else:
                     active_steps.add(sid)
 
                 tool_name = str(su.get("tool_name") or tool_info.get("name") or su.get("name") or st_type)
                 params = tool_info.get("parameters") if isinstance(tool_info.get("parameters"), dict) else {}
+                step_title, step_detail = format_tool_step(tool_name, params)
+                if on_timeline is not None:
+                    if done_state:
+                        st_n = "error" if st_state in ("ERROR", "FAILED") else ("denied" if st_state in ("CANCELED", "CANCELLED") else "done")
+                        on_timeline({"op": "tool_update", "id": sid, "title": step_title, "detail": step_detail, "status": st_n})
+                    else:
+                        on_timeline({"op": "tool_start", "id": sid, "name": tool_name, "title": step_title, "detail": step_detail})
                 cmd_line = str(params.get("CommandLine") or params.get("command") or "").strip()
                 path_arg = str(
                     params.get("Path")
@@ -3791,6 +6256,8 @@ def _run_simulated(
     on_delta: Callable[[str], None],
     on_tool: Callable[[str], None],
     live_handle: LiveTurnHandle | None = None,
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
 ) -> ExecutionResult:
     """Explicit opt-in simulation mode for testing (supports live mid-turn steer for CLI engines)."""
     engine_label = ENGINE_META.get(employee.engine, {}).get("label", employee.engine)
@@ -3805,13 +6272,23 @@ def _run_simulated(
 
         live_handle.attach(_sim_inject, mode_label=f"{employee.engine}_sim_live")
 
+    def _emit_tl(ev_obj: dict[str, Any]) -> None:
+        if on_timeline is not None:
+            on_timeline(ev_obj)
+
     try:
+        snippet = user_latest.strip().replace("\n", " ")[:48]
+        _emit_tl({"op": "thinking_delta", "id": "sim_th_1", "delta": f"正在分析需求「{snippet}」，检查项目目录 {Path(cwd).name or cwd} 中的上下文文件。"})
+        time.sleep(0.12)
+        _emit_tl({"op": "thinking_done", "id": "sim_th_1"})
+        step_title = f"读取  {Path(cwd).name or cwd}"
+        _emit_tl({"op": "tool_start", "id": "sim_t_1", "name": "Read", "title": step_title, "detail": cwd})
         on_tool(f"模拟读取工作区: {Path(cwd).name or cwd}")
-        time.sleep(0.2)
+        time.sleep(0.18)
+        _emit_tl({"op": "tool_update", "id": "sim_t_1", "status": "done", "output": f"工作目录已就绪: {cwd}"})
         if cancel_token.cancelled:
             return ExecutionResult(text="", stopped=True, simulated=True)
 
-        snippet = user_latest.strip().replace("\n", " ")[:48]
         reply = (
             f"收到「{snippet}」（模拟演示模式 · {employee.name} / {engine_label}）。\n"
             f"关闭「软件设置」中的模拟演示开关后将直接调用真实引擎。"
@@ -3822,6 +6299,7 @@ def _run_simulated(
                 return ExecutionResult(text="".join(acc), stopped=True, simulated=True)
             chunk = reply[idx:idx + 6]
             acc.append(chunk)
+            _emit_tl({"op": "text_delta", "id": "sim_txt_1", "delta": chunk})
             on_delta(chunk)
             time.sleep(0.02)
 
@@ -3829,6 +6307,7 @@ def _run_simulated(
             s_txt = steered_msgs.pop(0).strip().replace("\n", " ")[:48]
             extra = f"\n\n[已按实时插话调整] {s_txt}"
             acc.append(extra)
+            _emit_tl({"op": "text_delta", "id": "sim_txt_1", "delta": extra})
             on_delta(extra)
             time.sleep(0.05)
 
@@ -3854,14 +6333,24 @@ def run_employee_turn(
     project_binding: str = "",
     live_handle: LiveTurnHandle | None = None,
     on_turn_split: Callable[[str, str, str], None] | None = None,
+    on_timeline: Callable[[dict[str, Any]], None] | None = None,
+    on_interaction: Callable[[InteractionRequest], InteractionResponse] | None = None,
 ) -> ExecutionResult:
     """Execute one turn for an AI employee via its configured engine."""
+    try:
+        cwd = _validate_workdir(cwd)
+    except WorkdirUnavailableError as exc:
+        return ExecutionResult(text="", error=str(exc))
+
     if settings.simulation_mode:
-        return _run_simulated(employee, user_latest, cwd, cancel_token, on_delta, on_tool, live_handle=live_handle)
+        return _run_simulated(
+            employee, user_latest, cwd, cancel_token, on_delta, on_tool,
+            live_handle=live_handle, on_timeline=on_timeline, on_interaction=on_interaction,
+        )
 
     cfg = settings.engines.get(employee.engine) or EngineConfig(engine=employee.engine)
-    raw_timeout = settings.timeout_seconds
-    timeout = 0 if raw_timeout == 0 else max(30, int(raw_timeout if raw_timeout is not None else 240))
+    raw_timeout = int(settings.timeout_seconds or 0)
+    timeout = max(30, raw_timeout) if raw_timeout > 0 else 0
     use_resume = bool(settings.use_session_resume)
     dirs = [d for d in (extra_dirs or []) if d and os.path.isdir(d)]
 
@@ -3876,7 +6365,7 @@ def run_employee_turn(
             )
         return _run_antigravity(
             "", employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
-            live_handle=live_handle,
+            live_handle=live_handle, on_timeline=on_timeline, on_interaction=on_interaction,
         )
 
     exe, _src = resolve_executable(employee.engine, cfg.executable, allow_powershell=True)
@@ -3906,28 +6395,41 @@ def run_employee_turn(
 
     proxy_env = _proxy_env(resolve_effective_proxy(settings, employee.engine))
 
-    if employee.engine == "claude":
-        return _run_claude(
-            exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
-            extra_env=proxy_env, fallback_prompt=fallback_prompt, live_handle=live_handle,
-            on_turn_split=on_turn_split,
-        )
-    if employee.engine == "codex":
-        return _run_codex(
-            exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
-            extra_env=proxy_env, fallback_prompt=fallback_prompt, image_paths=image_paths, live_handle=live_handle,
-            on_turn_split=on_turn_split,
-        )
-    if employee.engine == "antigravity":
-        return _run_antigravity(
-            exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
-            extra_env=proxy_env, fallback_prompt=fallback_prompt, project_binding=project_binding,
-            image_paths=image_paths, live_handle=live_handle, on_turn_split=on_turn_split,
-        )
-    if employee.engine == "deepseek":
-        return _run_deepseek(
-            exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
-            extra_env=proxy_env, fallback_prompt=fallback_prompt,
-        )
+    try:
+        if employee.engine == "claude":
+            want_interactive = (cfg.backend or "interactive") != "cli"
+            if want_interactive and _has_winpty():
+                return _run_claude_interactive(
+                    exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token,
+                    on_delta, on_tool, extra_env=proxy_env, fallback_prompt=fallback_prompt,
+                    live_handle=live_handle, on_turn_split=on_turn_split,
+                    on_timeline=on_timeline, on_interaction=on_interaction,
+                )
+            return _run_claude(
+                exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
+                extra_env=proxy_env, fallback_prompt=fallback_prompt, live_handle=live_handle,
+                on_turn_split=on_turn_split, on_timeline=on_timeline, on_interaction=on_interaction,
+            )
+        if employee.engine == "codex":
+            return _run_codex(
+                exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
+                extra_env=proxy_env, fallback_prompt=fallback_prompt, image_paths=image_paths, live_handle=live_handle,
+                on_turn_split=on_turn_split, on_timeline=on_timeline, on_interaction=on_interaction,
+            )
+        if employee.engine == "antigravity":
+            return _run_antigravity(
+                exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
+                extra_env=proxy_env, fallback_prompt=fallback_prompt, project_binding=project_binding,
+                image_paths=image_paths, live_handle=live_handle, on_turn_split=on_turn_split,
+                on_timeline=on_timeline, on_interaction=on_interaction,
+            )
+        if employee.engine == "deepseek":
+            return _run_deepseek(
+                exe, employee, cfg, prompt, cwd, dirs, session_id, use_resume, timeout, cancel_token, on_delta, on_tool,
+                extra_env=proxy_env, fallback_prompt=fallback_prompt, on_timeline=on_timeline,
+                on_interaction=on_interaction,
+            )
+    except WorkdirUnavailableError as exc:
+        return ExecutionResult(text="", error=str(exc))
 
     return ExecutionResult(text="", error=f"不支持的引擎类型: {employee.engine}")

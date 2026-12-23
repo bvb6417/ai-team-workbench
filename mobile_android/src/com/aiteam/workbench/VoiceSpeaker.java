@@ -505,11 +505,19 @@ public final class VoiceSpeaker {
                     && !"message_delta".equals(ev)
                     && !"message_done".equals(ev)
                     && !"message_tool".equals(ev)
+                    && !"message_timeline".equals(ev)
+                    && !"interaction_request".equals(ev)
+                    && !"interaction_resolved".equals(ev)
+                    && !"interaction_sync".equals(ev)
                     && !"batch_done".equals(ev)) {
                 ev = obj.optString("type", ev);
             }
-            // Requirement: stay completely silent while AI is running commands / reading files
-            if ("message_tool".equals(ev)) {
+            // Requirement: stay completely silent while AI is running commands / reading files / thinking / waiting interaction
+            if ("message_tool".equals(ev)
+                    || "message_timeline".equals(ev)
+                    || "interaction_request".equals(ev)
+                    || "interaction_resolved".equals(ev)
+                    || "interaction_sync".equals(ev)) {
                 lastSseActivityMs = System.currentTimeMillis();
                 return;
             }

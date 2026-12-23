@@ -147,8 +147,6 @@ def main() -> None:
             "--java", str(BUILD_DIR / "gen"),
             "--min-sdk-version", "26",
             "--target-sdk-version", "34",
-            "--version-code", "8",
-            "--version-name", "1.2.0",
             "-o", str(base_apk),
             str(res_zip),
         ],

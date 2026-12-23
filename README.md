@@ -11,7 +11,8 @@
 ### 1. 多 AI CLI 群聊编排
 - **开箱自动发现**：免配置探测本机已安装的 `Antigravity (agy)`、`Codex`（支持 MSIX 桌面版内置 `codex.exe` 与独立 CLI）、`Claude Code`、`DeepSeek Harness (dsh)` 以及自定义 CLI 命令模板，直接读取各工具本地默认模型与登录态。
 - **群聊 `@` 调度与续聊**：通过输入栏点击头像或 `@` 呼唤单个或多个 AI 员工（支持串行 / 并行派发与自动回复接力）；后续不带 `@` 的追问自动延续上次对话的员工，并在对话内保留各 CLI 原生会话 ID（Session Resume）实现增量上下文同步。
-- **中途中止与实时纠偏**：支持运行中随时中断、中途追加纠偏指令（Steer）以及多轮请求队列调度。
+- **双端同步审批与过程提问**：支持 **Antigravity**、**Codex**、**Claude Code**（ConPTY + Hooks 交互模式）与 **DeepSeek Harness**（Cordis 桥接插件）在运行中途发起工具审批或多项选择题/自由输入询问；电脑端与 Android 手机端实时同步弹窗，任一端确认后自动同步关闭另一端。
+- **时间线过程展示、额度查询与实时纠偏**：按时间顺序折叠展示思考过程、工具调用与耗时摘要；支持免开对话直查 Codex / Antigravity 账号剩余额度、支持 Codex 速度档位切换、运行中随时中断、中途追加纠偏指令（Steer）以及多轮请求队列调度。
 - **本机外部会话导入**：只读扫描本机 Codex / Antigravity / Claude App 与 CLI 的历史对话，一键引入工作台继续推进。
 
 ### 2. 项目工作区与类微信桌面端
@@ -19,9 +20,9 @@
 - **富文本与工程协作体验**：基于 `Tkinter` + `tkwebui` 构建，支持 Markdown 代码块与表格、高分屏 LaTeX 数学公式渲染（`matplotlib` mathtext）、图片粘贴/拖放与内联缩略图预览、可点击本地文件链接，以及不调用真实 CLI 的模拟演示模式。
 
 ### 3. 原生 Android 手机端远程控制
-- **局域网 + 公网穿透**：桌面端内置 HTTP + SSE 远程服务；公网模式优先复用 `cloudflared` 建立 HTTPS 隧道，未安装时自动回退至 Windows 内置 OpenSSH 隧道（`localhost.run` / `pinggy`）。
+- **局域网 + 公网穿透**：桌面端内置 HTTP + SSE 远程服务；公网模式并行竞速 `cloudflared` 与 Windows 内置 OpenSSH 隧道（`localhost.run` / `serveo` / `pinggy`），并通过 DoH 固定 IP 探测验证外网可达性，避免系统负 DNS 缓存。
 - **硬件级设备信任**：Android 端首次配对时在 **Android Keystore** 中生成硬件绑定 ECDSA P-256 密钥对，并结合 `ANDROID_ID` 上报公钥指纹；桌面端扫码并人工确认后方可访问，所有请求均附带时间戳与 nonce 签名校验。
-- **移动端原生能力**：支持 SSE 实时流式输出、离线 KaTeX 公式与本地图片/消息 LRU 磁盘缓存、文件分片上传与预览、语音朗读模式（电脑端 Edge Neural TTS 合成 + 手机端前台服务保活播报）。
+- **移动端原生能力**：支持 SSE 实时流式输出与过程时间线折叠、双端同步工具审批与过程选择询问、手机端额度查询、离线 KaTeX 公式与本地图片/消息 LRU 磁盘缓存、文件分片上传与预览、语音朗读模式（电脑端 Edge Neural TTS 合成 + 手机端前台服务保活播报）。
 
 ## 快速开始（Windows 桌面端）
 
@@ -43,6 +44,7 @@ python main.py
 
 > 说明：
 > - `tkwebui[native]` 用于桌面端现代控件样式与高分屏适配；若在非 AMD64 或 Python 3.14+ 环境，可直接安装 `tkwebui`。
+> - `pywinpty` 用于启用 Claude Code 原生交互模式（ConPTY + Hooks）；未安装时会自动降级为流式 JSON 模式。
 > - `matplotlib` / `numpy` 用于桌面端 LaTeX 公式渲染，`edge-tts` 用于手机端语音播报合成；未安装时对应功能会自动降级，不影响主聊天流程。
 > - 如需手机端公网直连，可将 `cloudflared.exe` 放在程序根目录、`bin/` 目录或系统 `PATH` 中；未放置时会自动回退内置 OpenSSH 隧道。
 
@@ -74,19 +76,21 @@ ai-team-workbench/
 ├── main.py                     # 桌面端入口（双击 / python main.py）
 ├── requirements.txt            # Python 依赖清单
 ├── app/
-│   ├── engines.py              # CLI / App 自动探测与流式执行适配层
+│   ├── engines.py              # CLI / App 自动探测、流式执行与交互审批/提问适配层
+│   ├── dsh_bridge.mjs          # DeepSeek Harness (dsh) 过程提问与审批 Cordis 桥接插件
+│   ├── quota.py                # Codex / Antigravity 本地账号剩余额度查询
 │   ├── orchestrator.py         # 群聊调度、接力、排队、实时纠偏与朗读双轨编排
 │   ├── external_history.py     # 本地 Codex / Antigravity / Claude 历史对话只读扫描
 │   ├── storage.py              # SQLite 持久化层（data/app.db）
 │   ├── models.py               # 项目、对话、消息、员工、信任设备与设置模型
 │   ├── paths.py                # 源码 / 打包兼容路径与数据目录隔离
 │   ├── remote_server.py        # Android 伴侣端 HTTP + SSE 鉴权服务
-│   ├── remote_tunnel.py        # Cloudflare / OpenSSH 公网 HTTPS 隧道桥接
+│   ├── remote_tunnel.py        # Cloudflare / OpenSSH 并行竞速公网 HTTPS 隧道桥接
 │   ├── tts_engine.py           # 宿主端 Edge Neural TTS 合成与 LRU 缓存
-│   ├── ui_main.py              # 主窗口（项目树、聊天区、员工配置、手机互联与设置）
-│   ├── ui_chat_area.py         # 虚拟化聊天画布、气泡、代码块、表格与内联预览
+│   ├── ui_main.py              # 主窗口（项目树、聊天区、员工配置、手机互联、额度与设置）
+│   ├── ui_chat_area.py         # 虚拟化聊天画布、过程时间线、气泡、代码块、表格与内联预览
 │   ├── ui_project_tree.py      # 单画布项目→对话树侧边栏
-│   ├── ui_dialogs.py           # 新建项目、员工编辑、@弹窗、图片预览与外部会话导入
+│   ├── ui_dialogs.py           # 新建项目、员工编辑、审批/提问弹窗、@弹窗与外部会话导入
 │   ├── ui_icons.py             # 抗锯齿图标、头像合成与配对二维码生成
 │   ├── markdown_render.py      # Markdown 块级解析器
 │   └── latex_render.py         # LaTeX 高分屏公式渲染器

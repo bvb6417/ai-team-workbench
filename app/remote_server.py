@@ -142,11 +142,28 @@ class ChunkedUploadSession:
 class _MobileHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 32
+    request_queue_size = 64
 
     def __init__(self, server_address: tuple[str, int], bridge: "MobileRemoteBridge") -> None:
         self.bridge = bridge
         super().__init__(server_address, _MobileAPIHandler)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+                sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 20000, 5000))
+        except OSError:
+            pass
+        return sock, addr
+
+    def handle_error(self, request, client_address) -> None:
+        _, exc, _ = __import__("sys").exc_info()
+        if isinstance(exc, (ConnectionError, BrokenPipeError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class _MobileAPIHandler(BaseHTTPRequestHandler):
@@ -345,6 +362,20 @@ class _MobileAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(res, 200 if res.get("ok") else 400)
                 return
 
+            if method == "GET" and route == "api/interactions/pending":
+                conv_id = (query.get("conv_id") or [""])[0].strip()
+                self._send_json({"ok": True, "interactions": bridge.get_pending_interactions_payload(conv_id)})
+                return
+
+            m_ix_resp = re.fullmatch(r"api/interactions/([^/]+)/respond", route)
+            if method == "POST" and m_ix_resp:
+                ix_id = unquote(m_ix_resp.group(1))
+                payload = json.loads(body.decode("utf-8")) if body else {}
+                res = bridge.dispatch_respond_interaction(ix_id, payload, dev)
+                code = 200 if res.get("ok") else (404 if res.get("code") == "NOT_FOUND" else 400)
+                self._send_json(res, code)
+                return
+
             m_up_init = re.fullmatch(r"api/conversations/([^/]+)/upload/init", route)
             if method == "POST" and m_up_init:
                 conv_id = unquote(m_up_init.group(1))
@@ -406,6 +437,12 @@ class _MobileAPIHandler(BaseHTTPRequestHandler):
             if method == "POST" and route == "api/external/open":
                 payload = json.loads(body.decode("utf-8")) if body else {}
                 res = bridge.dispatch_open_external(payload)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            m_quota = re.fullmatch(r"api/employees/([^/]+)/quota", route)
+            if method == "POST" and m_quota:
+                res = bridge.dispatch_query_quota(unquote(m_quota.group(1)))
                 self._send_json(res, 200 if res.get("ok") else 400)
                 return
 
@@ -546,6 +583,16 @@ class _MobileAPIHandler(BaseHTTPRequestHandler):
 
         q = bridge.subscribe_sse(dev.device_id)
         try:
+            try:
+                pending_ix = bridge.get_pending_interactions_payload("")
+                sync_payload = json.dumps(
+                    {"type": "interaction_sync", "interactions": pending_ix},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                self._write_chunk(f"event: interaction_sync\ndata: {sync_payload}\n\n".encode("utf-8"))
+            except Exception:
+                pass
             while not bridge.stopping.is_set():
                 try:
                     ev = q.get(timeout=8.0)
@@ -592,6 +639,9 @@ class MobileRemoteBridge:
         get_external_list: Callable[[str, str, bool], dict[str, Any]] | None = None,
         on_open_external: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         on_update_employee: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        on_query_quota: Callable[[str], dict[str, Any]] | None = None,
+        get_pending_interactions: Callable[[str], list[dict[str, Any]]] | None = None,
+        on_respond_interaction: Callable[[str, dict[str, Any], TrustedDevice], dict[str, Any]] | None = None,
         get_proxy_url: Callable[[], str] | None = None,
         prefix: str = "",
         port: int = 18765,
@@ -611,6 +661,9 @@ class MobileRemoteBridge:
         self._get_external_list = get_external_list
         self._on_open_external = on_open_external
         self._on_update_employee = on_update_employee
+        self._on_query_quota = on_query_quota
+        self._get_pending_interactions = get_pending_interactions
+        self._on_respond_interaction = on_respond_interaction
 
         self.pc_name = socket.gethostname() or "AI-PC"
         self.prefix = prefix if prefix.startswith("/") and len(prefix) >= 8 else (
@@ -632,6 +685,7 @@ class MobileRemoteBridge:
         self._seen_nonces: dict[str, float] = {}
         self._sse_clients: dict[str, list["queue.Queue[dict[str, Any] | None]"]] = {}
         self._online_devices: dict[str, float] = {}
+        self._last_db_touch: dict[str, float] = {}
         self._device_cache: dict[str, TrustedDevice] = {}
         self._conv_ref_files: dict[str, set[str]] = {}
         self._allowed_dirs_cache: dict[str, tuple[float, list[Path]]] = {}
@@ -745,8 +799,9 @@ class MobileRemoteBridge:
         return self.tunnel.start(self.actual_port, ping_path=f"{self.prefix}/api/ping")
 
     def restart_tunnel(self) -> tuple[str, str]:
-        self.tunnel.stop()
-        return self.start_tunnel()
+        if not self.running:
+            self.start()
+        return self.tunnel.start(self.actual_port, ping_path=f"{self.prefix}/api/ping", replace=True)
 
     def stop_tunnel(self) -> None:
         self.tunnel.stop()
@@ -938,10 +993,13 @@ class MobileRemoteBridge:
                     return None, "重复请求被拒绝", "NONCE_REPLAY"
             else:
                 self._seen_nonces[nonce_key] = now_m
-            last_t = self._online_devices.get(dev_id, 0.0)
+            last_db_t = self._last_db_touch.get(dev_id, 0.0)
             self._online_devices[dev_id] = now_m
+            should_touch = (now_m - last_db_t) > 30.0
+            if should_touch:
+                self._last_db_touch[dev_id] = now_m
 
-        if now_m - last_t > 30.0:
+        if should_touch:
             threading.Thread(target=self._touch_async, args=(dev_id, client_ip), daemon=True).start()
         return dev, "", "OK"
 
@@ -1087,6 +1145,11 @@ class MobileRemoteBridge:
             return {"ok": False, "error": "当前版本不支持打开本机外部对话"}
         return self._on_open_external(payload)
 
+    def dispatch_query_quota(self, emp_id: str) -> dict[str, Any]:
+        if self._on_query_quota is None:
+            return {"ok": False, "error": "当前电脑端不支持额度查询"}
+        return self._on_query_quota(emp_id)
+
     def dispatch_update_employee(self, emp_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self._on_update_employee is None:
             return {"ok": False, "error": "当前版本不支持远程修改员工配置"}
@@ -1097,6 +1160,25 @@ class MobileRemoteBridge:
 
     def dispatch_retry(self, conv_id: str, msg_id: str) -> dict[str, Any]:
         return self._on_retry_message(conv_id, msg_id)
+
+    def get_pending_interactions_payload(self, conv_id: str = "") -> list[dict[str, Any]]:
+        if self._get_pending_interactions is None:
+            return []
+        try:
+            items = self._get_pending_interactions(conv_id)
+            return list(items) if isinstance(items, list) else []
+        except Exception:
+            return []
+
+    def dispatch_respond_interaction(
+        self,
+        interaction_id: str,
+        payload: dict[str, Any],
+        dev: TrustedDevice,
+    ) -> dict[str, Any]:
+        if self._on_respond_interaction is None:
+            return {"ok": False, "error": "当前电脑端不支持远程交互确认"}
+        return self._on_respond_interaction(interaction_id, payload, dev)
 
     def _resolve_upload_dir(self, conv_id: str) -> Path:
         roots = self._get_cached_allowed_roots(conv_id)

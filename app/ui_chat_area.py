@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+import ctypes
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -15,6 +17,47 @@ from tkinter import font as tkfont, ttk
 from typing import Callable
 from urllib.parse import unquote
 import webbrowser
+
+_REDRAW_LOCK_DEPTH: dict[int, int] = {}
+_WIN_USER32 = None
+if sys.platform == "win32":
+    try:
+        from ctypes import wintypes as _wintypes
+        _WIN_USER32 = ctypes.windll.user32
+        _WIN_USER32.SendMessageW.argtypes = [_wintypes.HWND, _wintypes.UINT, _wintypes.WPARAM, _wintypes.LPARAM]
+        _WIN_USER32.SendMessageW.restype = ctypes.c_ssize_t
+        _WIN_USER32.RedrawWindow.argtypes = [_wintypes.HWND, ctypes.c_void_p, _wintypes.HRGN, _wintypes.UINT]
+        _WIN_USER32.RedrawWindow.restype = _wintypes.BOOL
+    except Exception:
+        _WIN_USER32 = None
+
+
+def lock_child_redraw(widget: tk.Misc, lock: bool) -> None:
+    """Suppress/flush Win32 painting on a child HWND (never call on a top-level DWM frame)."""
+    if _WIN_USER32 is None:
+        return
+    try:
+        if not widget.winfo_exists():
+            return
+        hwnd = int(widget.winfo_id())
+        if not hwnd:
+            return
+        if lock:
+            depth = _REDRAW_LOCK_DEPTH.get(hwnd, 0) + 1
+            _REDRAW_LOCK_DEPTH[hwnd] = depth
+            if depth == 1:
+                _WIN_USER32.SendMessageW(hwnd, 0x000B, 0, 0)  # WM_SETREDRAW = 0
+        else:
+            depth = _REDRAW_LOCK_DEPTH.get(hwnd, 0) - 1
+            if depth <= 0:
+                _REDRAW_LOCK_DEPTH.pop(hwnd, None)
+                _WIN_USER32.SendMessageW(hwnd, 0x000B, 1, 0)  # WM_SETREDRAW = 1
+                # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW
+                _WIN_USER32.RedrawWindow(hwnd, None, None, 0x0185)
+            else:
+                _REDRAW_LOCK_DEPTH[hwnd] = depth
+    except Exception:
+        pass
 
 from tkwebui import PALETTE, ThemedMenu, Tooltip
 from tkwebui.core import _cached_patch as _tkwebui_cached_patch
@@ -230,6 +273,142 @@ _VOICE_HDR_RE = re.compile(r"(?m)^\s*(?:\*\*)?[\[【]\s*语音播报\s*[\]】](?
 _FULL_HDR_RE = re.compile(r"(?m)^\s*(?:\*\*)?[\[【]\s*完整回复\s*[\]】](?:\*\*)?\s*[:：]?\s*")
 
 
+_WORK_SEC_RE = re.compile(r"(?:^|[\s·])(\d+(?:\.\d+)?)s(?=$|[\s·])")
+
+
+def _parse_work_seconds(meta: str, timestamp: str, is_streaming: bool) -> float | None:
+    if meta:
+        m = _WORK_SEC_RE.search(meta)
+        if m:
+            try:
+                return max(0.0, float(m.group(1)))
+            except ValueError:
+                pass
+    if is_streaming and timestamp:
+        try:
+            dt = datetime.fromisoformat(timestamp.strip().replace(" ", "T"))
+            return max(0.0, (datetime.now() - dt).total_seconds())
+        except Exception:
+            pass
+    return None
+
+
+def _format_work_duration(sec: float | None) -> str:
+    if sec is None:
+        return ""
+    if sec < 1.0:
+        return f"{sec:.1f}s" if sec >= 0.1 else "<1s"
+    total_s = int(round(sec))
+    if total_s < 60:
+        return f"{total_s}s"
+    m, rem_s = divmod(total_s, 60)
+    if m < 60:
+        return f"{m}m {rem_s}s" if rem_s else f"{m}m"
+    h, rem_m = divmod(m, 60)
+    return f"{h}h {rem_m}m" if rem_m else f"{h}h"
+
+
+def _classify_tool_category(title: str, name: str = "") -> str:
+    verb = title.split("  ", 1)[0].strip() if "  " in title else ""
+    low_n = (name or "").strip().lower()
+    if verb in ("读取", "浏览", "查找", "检索") or low_n in (
+        "read", "read_file", "view_file", "view_file_outline", "view_code_item",
+        "grep", "grep_search", "glob", "list_dir", "find_by_name",
+    ):
+        return "查阅文件"
+    if verb == "命令" or low_n in ("bash", "run_command", "shell", "powershell", "pwsh", "commandexecution", "command_execution"):
+        return "运行命令"
+    if verb in ("编辑", "写入") or low_n in (
+        "edit", "edit_file", "write", "write_file", "filechange", "file_change",
+        "apply_patch", "replace_file_content", "multi_replace_file_content",
+    ):
+        return "编辑文件"
+    if verb in ("搜索", "抓取") or low_n in ("websearch", "web_search", "search_web", "webfetch", "read_url_content"):
+        return "联网搜索"
+    if verb == "询问用户" or low_n in ("askuserquestion", "ask_question", "ask_user_question", "request_user_input"):
+        return "询问确认"
+    if verb == "生图" or "image" in low_n:
+        return "生成图片"
+    if verb == "子代理" or low_n in ("agent", "task", "invoke_subagent"):
+        return "子代理协作"
+    if low_n in ("update_steps", "todowrite", "task_boundary"):
+        return "更新进度"
+    return "调用工具"
+
+
+def _split_timeline_process(eff_segs: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Split timeline into `(process_segs, final_segs)` around the last thinking/tool segment."""
+    last_proc = -1
+    for i, s in enumerate(eff_segs):
+        if s.get("kind") in ("thinking", "tool"):
+            last_proc = i
+    if last_proc < 0:
+        return [], list(eff_segs)
+    return list(eff_segs[: last_proc + 1]), list(eff_segs[last_proc + 1 :])
+
+
+def _summarize_process_header(
+    process_segs: list[dict],
+    *,
+    is_streaming: bool,
+    has_final_output: bool,
+    work_sec: float | None,
+) -> tuple[str, bool]:
+    """Build compact Codex/AGY-style collapsible summary header and live-state flag."""
+    think_segs = [s for s in process_segs if s.get("kind") == "thinking"]
+    tool_segs = [s for s in process_segs if s.get("kind") == "tool"]
+    n_tools = len(tool_segs)
+    n_done = sum(1 for s in tool_segs if str(s.get("status") or "done") != "running")
+    n_err = sum(1 for s in tool_segs if str(s.get("status") or "") == "error")
+    think_chars = sum(len(str(s.get("text") or "").strip()) for s in think_segs)
+    has_live_think = any(not bool(s.get("done", False)) for s in think_segs)
+    has_running_tool = any(str(s.get("status") or "") == "running" for s in tool_segs)
+
+    cats: list[str] = []
+    for s in tool_segs:
+        cat = _classify_tool_category(str(s.get("title") or ""), str(s.get("name") or ""))
+        if cat not in cats:
+            cats.append(cat)
+
+    dur_txt = _format_work_duration(work_sec)
+    is_live_phase = is_streaming and not has_final_output
+
+    if is_live_phase:
+        parts: list[str] = []
+        if has_running_tool:
+            parts.append(f"正在执行（{n_done}/{n_tools} 步）" if n_tools > 1 else "正在执行…")
+        elif has_live_think:
+            parts.append("思考中…")
+            if n_tools:
+                parts.append(f"已完成 {n_tools} 步")
+            elif think_chars:
+                parts.append(f"{think_chars} 字")
+        else:
+            parts.append(f"处理中 · {n_tools} 步" if n_tools else "思考中…")
+        if dur_txt:
+            parts.append(f"已进行 {dur_txt}")
+        if cats:
+            parts.append("、".join(cats[:3]))
+        return " · ".join(parts), True
+
+    parts = []
+    if n_tools > 0:
+        if dur_txt:
+            parts.append(f"已工作 {dur_txt}")
+        step_lbl = f"{n_tools} 步" + (f"（{n_err} 项异常）" if n_err else "")
+        parts.append(step_lbl)
+        if cats:
+            parts.append("、".join(cats[:3]))
+    else:
+        if dur_txt:
+            parts.append(f"已思考 {dur_txt}")
+        else:
+            parts.append("思考过程")
+        if think_chars:
+            parts.append(f"{think_chars} 字")
+    return " · ".join(parts), False
+
+
 def _split_voice_sections(content: str) -> tuple[str, str, bool]:
     """Return `(voice_part, full_part, is_voice_reply)` for dual-track voice replies."""
     if not content:
@@ -305,6 +484,9 @@ class SpeechBubble(ttk.Frame):
         on_toggle_voice_expand: Callable[[bool], None] | None = None,
         tool_expanded: bool = False,
         on_toggle_tool_expand: Callable[[bool], None] | None = None,
+        timeline_expand_state: dict[str, bool] | None = None,
+        on_timeline_layout_changed: Callable[[], None] | None = None,
+        on_atomic_update: Callable[[Callable[[], None]], None] | None = None,
         body_linespace: int | None = None,
         code_linespace: int | None = None,
         em_px: float | None = None,
@@ -338,6 +520,10 @@ class SpeechBubble(ttk.Frame):
         self._table_font = self._fonts.get("table", body_font)
         self._table_bold_font = self._fonts.get("table_bold", bold_font)
         self._table_code_font = self._fonts.get("table_code", code_font)
+        self._tl_hdr_font = self._fonts.get("tl_hdr", self._table_font)
+        self._tl_hdr_bold_font = self._fonts.get("tl_hdr_bold", self._table_bold_font)
+        self._tl_think_body_font = self._fonts.get("tl_think_body", self._table_font)
+        self._tl_code_font = self._fonts.get("tl_code", self._table_code_font)
         self._emoji_font = self._fonts.get("emoji")
         self._max_text_w = self.px(560)
         self._current_target_w = self.px(120)
@@ -352,12 +538,16 @@ class SpeechBubble(ttk.Frame):
         self._on_toggle_voice_expand = on_toggle_voice_expand
         self._tool_expanded = bool(tool_expanded)
         self._on_toggle_tool_expand = on_toggle_tool_expand
+        self._tl_expand_state: dict[str, bool] = timeline_expand_state if timeline_expand_state is not None else {}
+        self._on_timeline_layout_changed = on_timeline_layout_changed
+        self._on_atomic_update = on_atomic_update
         self._tool_events: list[str] = []
         self._tool_detail_sig: tuple | None = None
         self._last_render_args: tuple | None = None
         self._raw_content = ""
         self._render_sig: tuple | None = None
         self._link_targets: dict[str, LinkTarget] = {}
+        self._link_press_info: tuple[int, int, str, tk.Text] | None = None
         self._inline_photos: list[tk.PhotoImage] = []
         self._media_photos: list[tk.PhotoImage] = []
         self._embedded_widgets: list[tk.Misc] = []
@@ -365,7 +555,16 @@ class SpeechBubble(ttk.Frame):
         self._rendered_images: list[str] = []
         self._tool_tip_text = ""
 
-        # Optional tool activity strip & expandable detail list (created lazily only when tool events exist)
+        # Chronological inline timeline state (rendered in single self.text — zero nested HWNDs!)
+        self._tl_active = False
+        self._tl_last_args: tuple | None = None
+        self._tl_sig: tuple | None = None
+        self._tl_tog_tags: dict[str, tuple[str, bool]] = {}
+        self._tl_seg_tags: dict[str, dict] = {}
+        self._tl_hover_tag: str | None = None
+        self._tl_press_info: tuple[int, int, str, tk.Text] | None = None
+
+        # Optional tool activity strip & expandable detail list (legacy messages without timeline)
         self.tool_var: tk.StringVar | None = None
         self.tool_label: tk.Label | None = None
         self.tool_detail_wrap: tk.Frame | None = None
@@ -380,13 +579,20 @@ class SpeechBubble(ttk.Frame):
         self.text_host.pack_propagate(False)
         self.text_host.pack(fill="x", expand=True)
 
-        sel_bg = "#78D64B" if side == "right" else "#D9ECFF"
+        sel_bg = "#78D64B" if side == "right" else "#CCE4FF"
         link_fg = "#087DFF" if side == "left" else "#095496"
         code_bg = USER_CODE_BG if side == "right" else "#EFF2F6"
         code_fg = "#124116" if side == "right" else "#1E293B"
         quote_bg = "#8AE35E" if side == "right" else "#F6F8FB"
         quote_fg = "#1B4318" if side == "right" else "#475569"
         quote_bar = "#1C7430" if side == "right" else "#07C160"
+        self._sel_bg = sel_bg
+        self._link_fg = link_fg
+        self._code_bg = code_bg
+        self._code_fg = code_fg
+        self._quote_bg = quote_bg
+        self._quote_fg = quote_fg
+        self._quote_bar = quote_bar
 
         self.text = tk.Text(
             self.text_host,
@@ -404,6 +610,7 @@ class SpeechBubble(ttk.Frame):
             spacing3=self.px(2),
             selectbackground=sel_bg,
             selectforeground="#14181F",
+            inactiveselectbackground=sel_bg,
             cursor="xterm",
             takefocus=False,
         )
@@ -418,11 +625,34 @@ class SpeechBubble(ttk.Frame):
             quote_bar=quote_bar,
             is_table_cell=False,
         )
-        self.text.bind("<Button-3>", self._on_text_right_click)
+        self._bind_selectable_text(self.text, on_rclick=lambda e, w=self.text: self._on_text_right_click(e, w))
         self.text.configure(state="disabled")
 
         # Container for inline image thumbnails below the text (created lazily only when images exist)
         self.media_box: tk.Frame | None = None
+
+    def _bind_selectable_text(
+        self,
+        w: tk.Text,
+        *,
+        on_rclick: Callable | None = None,
+    ) -> None:
+        """Make a read-only tk.Text reliably selectable with visible highlight & working Ctrl+C on Windows."""
+        w.bind("<ButtonPress-1>", lambda _e, tw=w: tw.focus_set(), add="+")
+        w.bind("<Control-c>", lambda _e, tw=w: self._copy_widget_selection(tw))
+        w.bind("<Control-C>", lambda _e, tw=w: self._copy_widget_selection(tw))
+        if on_rclick is not None:
+            w.bind("<Button-3>", on_rclick)
+
+    def _copy_widget_selection(self, w: tk.Text) -> str | None:
+        try:
+            selected = w.get("sel.first", "sel.last")
+        except tk.TclError:
+            selected = ""
+        if selected:
+            self._on_copy_text(selected)
+            return "break"
+        return None
 
     def _configure_rich_tags(
         self,
@@ -448,8 +678,11 @@ class SpeechBubble(ttk.Frame):
         t.tag_configure("link_base", foreground=link_fg, font=bf)
         t.tag_bind("link_base", "<Enter>", lambda _e, w=t: w.configure(cursor="hand2"))
         t.tag_bind("link_base", "<Leave>", lambda _e, w=t: w.configure(cursor="xterm"))
-        t.tag_bind("link_base", "<Button-1>", lambda e, w=t: self._on_link_base_click(e, w))
         t.tag_bind("link_base", "<Button-3>", lambda e, w=t: self._on_link_base_rclick(e, w))
+        t.bind("<ButtonPress-1>", lambda e, w=t: self._on_rich_text_press(e, w), add="+")
+        t.bind("<ButtonRelease-1>", lambda e, w=t: self._on_rich_text_release(e, w), add="+")
+        t.bind("<Double-Button-1>", lambda e, w=t: self._on_rich_text_multi_click(e, w))
+        t.bind("<Triple-Button-1>", lambda e, w=t: self._on_rich_text_multi_click(e, w))
         t.tag_configure("muted", foreground="#6B7280")
         t.tag_configure("err", foreground="#C62828")
         if self._emoji_font is not None:
@@ -458,6 +691,8 @@ class SpeechBubble(ttk.Frame):
         if is_table_cell:
             if self._emoji_font is not None:
                 t.tag_raise("emoji")
+            t.tag_configure("sel", background=self._sel_bg, foreground="#14181F")
+            t.tag_raise("sel")
             return
 
         t.tag_configure(
@@ -504,8 +739,121 @@ class SpeechBubble(ttk.Frame):
                 t.tag_configure(f"li_{lv}", lmargin1=lm1, lmargin2=lm2, spacing1=self.px(2), spacing3=self.px(2))
         t.tag_configure("block_embed", spacing1=self.px(4), spacing3=self.px(5))
         t.tag_configure("hr_line", spacing1=self.px(3), spacing3=self.px(3))
+
+        # Chronological inline timeline tags (unified collapsible process block + thinking/tool sub-rows)
+        t.tag_configure(
+            "tl_proc_hdr",
+            font=self._tl_hdr_bold_font,
+            foreground="#64748B",
+            lmargin1=self.px(2),
+            lmargin2=self.px(16),
+            spacing1=self.px(2),
+            spacing3=self.px(4),
+        )
+        t.tag_configure(
+            "tl_proc_hdr_live",
+            font=self._tl_hdr_bold_font,
+            foreground="#0F766E",
+            lmargin1=self.px(2),
+            lmargin2=self.px(16),
+            spacing1=self.px(2),
+            spacing3=self.px(4),
+        )
+        t.tag_configure(
+            "tl_proc_rail",
+            foreground="#CBD5E1",
+            font=self._tl_hdr_bold_font,
+        )
+        t.tag_configure(
+            "tl_proc_note",
+            font=self._tl_think_body_font,
+            foreground="#526071",
+            lmargin1=self.px(8),
+            lmargin2=self.px(20),
+            spacing1=self.px(2),
+            spacing2=self.px(2),
+            spacing3=self.px(2),
+        )
+        t.tag_configure(
+            "tl_proc_clip",
+            font=self._tl_hdr_font,
+            foreground="#94A3B8",
+            lmargin1=self.px(8),
+            lmargin2=self.px(20),
+            spacing1=self.px(2),
+            spacing3=self.px(2),
+        )
+        t.tag_configure(
+            "tl_think_hdr",
+            font=self._tl_hdr_font,
+            foreground="#64748B",
+            lmargin1=self.px(8),
+            lmargin2=self.px(22),
+            spacing1=self.px(2),
+            spacing3=self.px(2),
+        )
+        t.tag_configure(
+            "tl_think_hdr_live",
+            font=self._tl_hdr_bold_font,
+            foreground="#0F766E",
+            lmargin1=self.px(8),
+            lmargin2=self.px(22),
+            spacing1=self.px(2),
+            spacing3=self.px(2),
+        )
+        t.tag_configure(
+            "tl_think_body",
+            font=self._tl_think_body_font,
+            foreground="#526071",
+            background="#F8FAFC",
+            lmargin1=self.px(16),
+            lmargin2=self.px(28),
+            rmargin=self.px(6),
+            spacing1=self.px(2),
+            spacing2=self.px(2),
+            spacing3=self.px(2),
+        )
+        t.tag_configure("tl_think_bar", foreground="#CBD5E1", background="#F8FAFC", font=self._tl_hdr_bold_font)
+        t.tag_configure(
+            "tl_tool_row",
+            lmargin1=self.px(8),
+            lmargin2=self.px(26),
+            spacing1=self.px(2),
+            spacing3=self.px(2),
+        )
+        t.tag_configure("tl_glyph_running", foreground="#0EA5E9", font=self._tl_hdr_bold_font)
+        t.tag_configure("tl_glyph_done", foreground="#10B981", font=self._tl_hdr_bold_font)
+        t.tag_configure("tl_glyph_error", foreground="#DC2626", font=self._tl_hdr_bold_font)
+        t.tag_configure("tl_glyph_denied", foreground="#D97706", font=self._tl_hdr_bold_font)
+        t.tag_configure("tl_tool_verb", foreground="#64748B", font=self._tl_hdr_bold_font)
+        t.tag_configure("tl_tool_target", foreground="#334155", font=self._tl_code_font)
+        t.tag_configure("tl_tool_chev", foreground="#94A3B8", font=self._tl_hdr_font)
+        t.tag_configure(
+            "tl_tool_detail",
+            font=self._tl_code_font,
+            foreground="#334155",
+            background="#F8FAFC",
+            lmargin1=self.px(18),
+            lmargin2=self.px(30),
+            rmargin=self.px(6),
+            spacing1=self.px(1),
+            spacing2=self.px(2),
+            spacing3=self.px(2),
+        )
+        t.tag_configure("tl_tool_bar", foreground="#CBD5E1", background="#F8FAFC", font=self._tl_hdr_bold_font)
+        t.tag_configure("tl_tool_out_lbl", foreground="#64748B", background="#F8FAFC", font=self._tl_hdr_bold_font)
+        t.tag_configure("tl_more_hint", foreground="#94A3B8", background="#F8FAFC", font=self._tl_hdr_font)
+        t.tag_configure("tl_seg_gap", font=("Microsoft YaHei UI", 3), spacing1=self.px(2), spacing3=self.px(2))
+
+        t.tag_bind("tl_toggle_base", "<Motion>", lambda e, w=t: self._on_tl_toggle_motion(e, w))
+        t.tag_bind("tl_toggle_base", "<Leave>", lambda _e, w=t: self._on_tl_toggle_leave(w))
+
         if self._emoji_font is not None:
             t.tag_raise("emoji")
+        # Critical: raise `sel` above all background-colored tags (`code`, `quote`, `codeblock`, `tl_*`, `link_*`)
+        # so dragging across Markdown and inline timelines always shows a unified, crisp selection highlight!
+        t.tag_configure("sel", background=self._sel_bg, foreground="#14181F")
+        t.tag_raise("sel")
 
     def recolor(self, fill: str, border: str) -> None:
         if fill == self.fill and border == self.border:
@@ -515,6 +863,11 @@ class SpeechBubble(ttk.Frame):
         self.configure(style=_bubble_style(self, fill, border, self.surround, self.radius))
         self.text_host.configure(bg=fill)
         self.text.configure(bg=fill)
+        for tag in ("li_0", "li_1", "li_2", "li_3"):
+            try:
+                self.text.tag_configure(tag, lmargincolor=fill)
+            except tk.TclError:
+                pass
         if self.media_box is not None:
             self.media_box.configure(bg=fill)
 
@@ -612,8 +965,9 @@ class SpeechBubble(ttk.Frame):
                 pady=self.px(5),
                 spacing1=self.px(1),
                 spacing3=self.px(2),
-                selectbackground="#D9ECFF" if self.side == "left" else "#78D64B",
+                selectbackground="#CCE4FF" if self.side == "left" else "#78D64B",
                 selectforeground="#14181F",
+                inactiveselectbackground="#CCE4FF" if self.side == "left" else "#78D64B",
                 cursor="xterm",
                 takefocus=False,
             )
@@ -621,6 +975,8 @@ class SpeechBubble(ttk.Frame):
             self.tool_detail_text.tag_configure("step_idx", foreground="#94A3B8" if self.side == "left" else "#23571A")
             self.tool_detail_text.tag_configure("step_text", foreground="#475569" if self.side == "left" else "#1B4318")
             self.tool_detail_text.tag_configure("step_steer", foreground="#0A66C2" if self.side == "left" else "#095496")
+            self.tool_detail_text.tag_raise("sel")
+            self._bind_selectable_text(self.tool_detail_text, on_rclick=self._on_tool_right_click)
             self.tool_detail_bar = ttk.Scrollbar(
                 self.tool_detail_wrap,
                 orient="vertical",
@@ -756,21 +1112,28 @@ class SpeechBubble(ttk.Frame):
     def _toggle_tool_expand(self, _event=None) -> str:
         if not self._tool_events:
             return "break"
-        self._tool_expanded = not self._tool_expanded
-        self._update_tool_header()
-        if self.tool_label is not None and self.tool_label.winfo_manager():
-            self.tool_label.pack_configure(pady=(0, self.px(3) if self._tool_expanded else self.px(6)))
-        if self._last_render_args is not None:
-            is_streaming = bool(self._last_render_args[3])
-            target_w = self._estimate_target_width(self._last_display_txt, self._last_blocks, is_streaming=is_streaming)
-            if self._last_is_voice_full:
-                target_w = max(target_w, min(self._max_text_w, self.px(290)))
-            if abs(target_w - self._current_target_w) >= 2:
-                self._current_target_w = target_w
-                self._fit_size(target_w)
-        self._sync_tool_detail()
-        if self._on_toggle_tool_expand is not None:
-            self._on_toggle_tool_expand(self._tool_expanded)
+
+        def _do() -> None:
+            self._tool_expanded = not self._tool_expanded
+            self._update_tool_header()
+            if self.tool_label is not None and self.tool_label.winfo_manager():
+                self.tool_label.pack_configure(pady=(0, self.px(3) if self._tool_expanded else self.px(6)))
+            if self._last_render_args is not None:
+                is_streaming = bool(self._last_render_args[3])
+                target_w = self._estimate_target_width(self._last_display_txt, self._last_blocks, is_streaming=is_streaming)
+                if self._last_is_voice_full:
+                    target_w = max(target_w, min(self._max_text_w, self.px(290)))
+                if abs(target_w - self._current_target_w) >= 2:
+                    self._current_target_w = target_w
+                    self._fit_size(target_w)
+            self._sync_tool_detail()
+            if self._on_toggle_tool_expand is not None:
+                self._on_toggle_tool_expand(self._tool_expanded)
+
+        if self._on_atomic_update is not None:
+            self._on_atomic_update(_do)
+        else:
+            _do()
         return "break"
 
     def _ensure_voice_controls(self, has_voice: bool, has_full: bool) -> None:
@@ -828,12 +1191,231 @@ class SpeechBubble(ttk.Frame):
             self._voice_toggle_btn.pack_forget()
 
     def _toggle_voice_expand(self, _event=None) -> str:
-        self._voice_expanded = not self._voice_expanded
-        if self._on_toggle_voice_expand is not None:
-            self._on_toggle_voice_expand(self._voice_expanded)
-        if self._last_render_args is not None:
-            content, max_text_w, is_error, is_streaming, workdir, extra_workdirs, attachments = self._last_render_args
-            self._render_sig = None
+        def _do() -> None:
+            self._voice_expanded = not self._voice_expanded
+            if self._on_toggle_voice_expand is not None:
+                self._on_toggle_voice_expand(self._voice_expanded)
+            if self._last_render_args is not None:
+                content, max_text_w, is_error, is_streaming, workdir, extra_workdirs, attachments = self._last_render_args
+                self._render_sig = None
+                self.set_content(
+                    content,
+                    max_text_w,
+                    is_error=is_error,
+                    is_streaming=is_streaming,
+                    workdir=workdir,
+                    extra_workdirs=extra_workdirs,
+                    attachments=attachments,
+                )
+
+        if self._on_atomic_update is not None:
+            self._on_atomic_update(_do)
+        else:
+            _do()
+        return "break"
+
+    def _clear_dynamic_tags(self) -> None:
+        t = self.text
+        for tg in list(self._link_targets.keys()):
+            try:
+                t.tag_delete(tg)
+            except tk.TclError:
+                pass
+        for tg in list(self._tl_tog_tags.keys()):
+            try:
+                t.tag_delete(tg)
+            except tk.TclError:
+                pass
+        for tg in list(self._tl_seg_tags.keys()):
+            try:
+                t.tag_delete(tg)
+            except tk.TclError:
+                pass
+        self._link_targets.clear()
+        self._tl_tog_tags.clear()
+        self._tl_seg_tags.clear()
+        self._tl_hover_tag = None
+        self._tl_press_info = None
+        self._inline_photos.clear()
+
+    def _deactivate_timeline_view(self) -> None:
+        if not self._tl_active:
+            return
+        self._tl_active = False
+        self._tl_sig = None
+        self._tl_last_args = None
+        self._render_sig = None
+
+    def _find_tl_tog_tag(self, widget: tk.Text, event) -> str | None:
+        try:
+            idx = widget.index(f"@{event.x},{event.y}")
+            dli = widget.dlineinfo(idx)
+            if dli is not None:
+                _lx, ly, _lw, lh, _bl = dli
+                if event.y < ly - 2 or event.y > ly + lh + 2:
+                    return None
+            for tg in widget.tag_names(idx):
+                if tg in self._tl_tog_tags:
+                    return tg
+        except tk.TclError:
+            pass
+        return None
+
+    def _on_rich_text_press(self, event, widget: tk.Text) -> None:
+        """Record press position for both timeline toggles and clickable links without blocking text selection."""
+        tg = self._find_tl_tog_tag(widget, event)
+        if tg is not None:
+            self._tl_press_info = (event.x_root, event.y_root, tg, widget)
+            self._link_press_info = None
+            return None
+        self._tl_press_info = None
+        tn = self._find_link_tag(widget, event)
+        if tn is not None:
+            self._link_press_info = (event.x_root, event.y_root, tn, widget)
+        else:
+            self._link_press_info = None
+        return None
+
+    def _on_rich_text_multi_click(self, event, widget: tk.Text) -> str | None:
+        """Prevent Tk Text's default word/line selection when rapidly clicking a thinking/tool toggle header."""
+        tg = self._find_tl_tog_tag(widget, event)
+        if tg is None:
+            return None
+        try:
+            widget.tag_remove("sel", "1.0", "end")
+        except tk.TclError:
+            pass
+        self._tl_press_info = (event.x_root, event.y_root, tg, widget)
+        self._link_press_info = None
+        return "break"
+
+    def _on_rich_text_release(self, event, widget: tk.Text) -> str | None:
+        tl_info = self._tl_press_info
+        self._tl_press_info = None
+        if tl_info is not None and tl_info[3] is widget:
+            if abs(event.x_root - tl_info[0]) <= 5 and abs(event.y_root - tl_info[1]) <= 5:
+                # Treat small pointer jitter (<=5px) on a toggle header as a clean click, not text selection.
+                try:
+                    widget.tag_remove("sel", "1.0", "end")
+                except tk.TclError:
+                    pass
+                meta = self._tl_tog_tags.get(tl_info[2])
+                if meta is not None:
+                    self._toggle_tl_segment(meta[0], meta[1])
+                    return "break"
+            return None
+        return self._on_link_base_release(event, widget)
+
+    def _on_tl_toggle_motion(self, event, widget: tk.Text) -> None:
+        tg = self._find_tl_tog_tag(widget, event)
+        if tg == self._tl_hover_tag:
+            return
+        if self._tl_hover_tag is not None:
+            try:
+                widget.tag_configure(self._tl_hover_tag, background="")
+            except tk.TclError:
+                pass
+        self._tl_hover_tag = tg
+        if tg is not None:
+            try:
+                widget.tag_configure(tg, background="#F1F5F9")
+                widget.configure(cursor="hand2")
+            except tk.TclError:
+                pass
+        else:
+            try:
+                widget.configure(cursor="xterm")
+            except tk.TclError:
+                pass
+
+    def _on_tl_toggle_leave(self, widget: tk.Text) -> None:
+        if self._tl_hover_tag is not None:
+            try:
+                widget.tag_configure(self._tl_hover_tag, background="")
+            except tk.TclError:
+                pass
+            self._tl_hover_tag = None
+        try:
+            widget.configure(cursor="xterm")
+        except tk.TclError:
+            pass
+
+    def _on_tl_toggle_press(self, event, widget: tk.Text) -> None:
+        tg = self._find_tl_tog_tag(widget, event)
+        if tg is not None:
+            self._tl_press_info = (event.x_root, event.y_root, tg, widget)
+        else:
+            self._tl_press_info = None
+        return None
+
+    def _on_tl_toggle_release(self, event, widget: tk.Text) -> str | None:
+        info = self._tl_press_info
+        self._tl_press_info = None
+        if info is None or info[3] is not widget:
+            return None
+        if abs(event.x_root - info[0]) > 4 or abs(event.y_root - info[1]) > 4:
+            return None
+        try:
+            if widget.get("sel.first", "sel.last"):
+                return None
+        except tk.TclError:
+            pass
+        meta = self._tl_tog_tags.get(info[2])
+        if meta is None:
+            return None
+        seg_id, default_exp = meta
+        self._toggle_tl_segment(seg_id, default_exp)
+        return "break"
+
+    def _toggle_tl_segment(self, seg_id: str, default_exp: bool) -> None:
+        if not self._tl_active or self._tl_last_args is None:
+            return
+
+        def _do() -> None:
+            cur_exp = bool(self._tl_expand_state.get(seg_id, default_exp))
+            self._tl_expand_state[seg_id] = not cur_exp
+            eff_segs, max_text_w, content, is_error, is_streaming, workdir, extra_workdirs, attachments, meta, timestamp = self._tl_last_args
+            self._tl_sig = None
+            self.set_timeline(
+                eff_segs,
+                max_text_w,
+                content=content,
+                is_error=is_error,
+                is_streaming=is_streaming,
+                workdir=workdir,
+                extra_workdirs=extra_workdirs,
+                attachments=attachments,
+                meta=meta,
+                timestamp=timestamp,
+            )
+
+        if self._on_atomic_update is not None:
+            self._on_atomic_update(_do)
+        else:
+            _do()
+            if self._on_timeline_layout_changed is not None:
+                self._on_timeline_layout_changed()
+
+    def set_timeline(
+        self,
+        timeline: list[dict],
+        max_text_w: int,
+        *,
+        content: str = "",
+        is_error: bool = False,
+        is_streaming: bool = False,
+        workdir: str = "",
+        extra_workdirs: list[str] | None = None,
+        attachments: list[str] | None = None,
+        meta: str = "",
+        timestamp: str = "",
+    ) -> None:
+        """Render unified collapsible thinking/tool process block + final Markdown inside ONE tk.Text."""
+        self._max_text_w = max(self.px(180), max_text_w)
+        self._raw_content = content or ""
+        _vp, _fp, is_voice = _split_voice_sections(self._raw_content) if (self.side == "left" and not is_error) else ("", "", False)
+        if not timeline or self.side != "left" or is_voice:
+            self._deactivate_timeline_view()
             self.set_content(
                 content,
                 max_text_w,
@@ -843,7 +1425,358 @@ class SpeechBubble(ttk.Frame):
                 extra_workdirs=extra_workdirs,
                 attachments=attachments,
             )
-        return "break"
+            return
+
+        eff_segs: list[dict] = [dict(s) for s in timeline if isinstance(s, dict) and s.get("kind") in ("thinking", "tool", "text")]
+        has_text_seg = any(s.get("kind") == "text" and str(s.get("text") or "").strip() for s in eff_segs)
+        clean_content = (content or "").strip()
+        if not is_streaming and clean_content:
+            if not has_text_seg:
+                eff_segs.append({"kind": "text", "id": "_fallback_txt", "text": clean_content, "_is_error": is_error})
+            elif is_error and "⚠" in clean_content:
+                err_idx = clean_content.rfind("⚠")
+                err_tail = clean_content[err_idx:].strip()
+                last_txt = next((str(s.get("text") or "") for s in reversed(eff_segs) if s.get("kind") == "text"), "")
+                if err_tail and err_tail not in last_txt:
+                    eff_segs.append({"kind": "text", "id": "_err_tail", "text": err_tail, "_is_error": True})
+
+        if not eff_segs:
+            self._deactivate_timeline_view()
+            self.set_content(
+                content, max_text_w, is_error=is_error, is_streaming=is_streaming,
+                workdir=workdir, extra_workdirs=extra_workdirs, attachments=attachments,
+            )
+            return
+
+        # Hide legacy top tool pill / voice controls; keep single self.text_host mapped!
+        if self.tool_detail_wrap is not None and self.tool_detail_wrap.winfo_manager():
+            self.tool_detail_wrap.pack_forget()
+        if self.tool_label is not None and self.tool_label.winfo_manager():
+            self.tool_label.pack_forget()
+        if self._voice_badge is not None and self._voice_badge.winfo_manager():
+            self._voice_badge.pack_forget()
+        if self._voice_toggle_btn is not None and self._voice_toggle_btn.winfo_manager():
+            self._voice_toggle_btn.pack_forget()
+        if not self.text_host.winfo_manager():
+            if self.media_box is not None and self.media_box.winfo_manager():
+                self.text_host.pack(before=self.media_box, fill="x", expand=True)
+            else:
+                self.text_host.pack(fill="x", expand=True)
+
+        self._tl_active = True
+        self._render_sig = None
+        self._tl_last_args = (eff_segs, max_text_w, content, is_error, is_streaming, workdir, extra_workdirs, attachments, meta, timestamp)
+
+        process_segs, final_segs = _split_timeline_process(eff_segs)
+        has_final_output = any(s.get("kind") == "text" and str(s.get("text") or "").strip() for s in final_segs)
+        work_sec = _parse_work_seconds(meta, timestamp, is_streaming)
+        proc_hdr_txt, is_live_phase = (
+            _summarize_process_header(
+                process_segs,
+                is_streaming=is_streaming,
+                has_final_output=has_final_output,
+                work_sec=work_sec,
+            )
+            if process_segs
+            else ("", False)
+        )
+        # Auto-expand while actively thinking/running tools; auto-collapse as soon as final output starts or turn ends!
+        proc_key = "_proc_live" if is_live_phase else "_proc_done"
+        proc_default_exp = is_live_phase
+        proc_expanded = bool(self._tl_expand_state.get(proc_key, proc_default_exp)) if process_segs else False
+        live_show_all = bool(self._tl_expand_state.get("_proc_live_all", False))
+
+        target_w = self._estimate_timeline_width(
+            eff_segs,
+            is_streaming=is_streaming,
+            proc_header=proc_hdr_txt,
+            final_segs=final_segs,
+        )
+        self._current_target_w = target_w
+
+        sig_items = []
+        for idx, s in enumerate(eff_segs):
+            kind = s.get("kind")
+            sid = str(s.get("id") or f"seg_{idx}")
+            if kind == "thinking":
+                done = bool(s.get("done", False)) or (not is_streaming) or has_final_output
+                exp = bool(self._tl_expand_state.get(sid, not done))
+                sig_items.append((kind, sid, s.get("text"), done, exp))
+            elif kind == "tool":
+                exp = bool(self._tl_expand_state.get(sid, False))
+                sig_items.append((kind, sid, s.get("title"), s.get("detail"), s.get("status"), s.get("output"), exp))
+            else:
+                sig_items.append((kind, sid, s.get("text"), bool(s.get("_is_error"))))
+        sig = (
+            target_w,
+            is_streaming,
+            is_error,
+            proc_hdr_txt,
+            proc_expanded,
+            live_show_all,
+            workdir,
+            tuple(extra_workdirs or ()),
+            tuple(attachments or ()),
+            tuple(sig_items),
+        )
+        if sig == self._tl_sig:
+            return
+        self._tl_sig = sig
+
+        self._clear_embedded_widgets()
+        self._clear_dynamic_tags()
+
+        t = self.text
+        t.configure(state="normal")
+        t.delete("1.0", "end")
+
+        found_images: list[str] = []
+        glyph_map = {
+            "running": ("● ", "tl_glyph_running"),
+            "done": ("✓ ", "tl_glyph_done"),
+            "error": ("✗ ", "tl_glyph_error"),
+            "denied": ("⊘ ", "tl_glyph_denied"),
+        }
+
+        if process_segs:
+            proc_arrow = "▾" if proc_expanded else "▸"
+            proc_style = "tl_proc_hdr_live" if is_live_phase else "tl_proc_hdr"
+            proc_tog = "tl_tog_proc"
+            self._tl_tog_tags[proc_tog] = (proc_key, proc_default_exp)
+            t.insert("end", f"{proc_arrow} {proc_hdr_txt}\n", (proc_style, "tl_toggle_base", proc_tog))
+
+            if proc_expanded:
+                visible_proc = list(enumerate(process_segs))
+                hidden_cnt = 0
+                if is_live_phase and not live_show_all and len(visible_proc) > 7:
+                    hidden_cnt = len(visible_proc) - 6
+                    visible_proc = visible_proc[-6:]
+                    clip_tog = "tl_tog_live_all"
+                    self._tl_tog_tags[clip_tog] = ("_proc_live_all", False)
+                    t.insert("end", "▏ ", ("tl_proc_clip", "tl_proc_rail"))
+                    t.insert(
+                        "end",
+                        f"… 较早的 {hidden_cnt} 步已折叠（点击展开全部）\n",
+                        ("tl_proc_clip", "tl_toggle_base", clip_tog),
+                    )
+
+                for idx, seg in visible_proc:
+                    kind = str(seg.get("kind") or "")
+                    seg_id = str(seg.get("id") or f"seg_{idx}")
+                    seg_tag = f"tl_seg_{idx}"
+                    self._tl_seg_tags[seg_tag] = seg
+                    seg_start = t.index("end-1c")
+
+                    if kind == "thinking":
+                        raw_t = str(seg.get("text") or "").strip()
+                        done = bool(seg.get("done", False)) or (not is_streaming) or has_final_output
+                        default_exp = not done
+                        expanded = bool(self._tl_expand_state.get(seg_id, default_exp))
+                        arrow = "▾" if expanded else "▸"
+                        n_chars = len(raw_t)
+                        if not done:
+                            hdr_txt = f"{arrow} 思考中…（{n_chars} 字）" if n_chars else f"{arrow} 思考中…"
+                            hdr_style = "tl_think_hdr_live"
+                        else:
+                            hdr_txt = f"{arrow} 思考过程 · {n_chars} 字" if n_chars else f"{arrow} 思考过程"
+                            hdr_style = "tl_think_hdr"
+
+                        t.insert("end", "▏ ", (hdr_style, "tl_proc_rail"))
+                        if raw_t:
+                            tog_tag = f"tl_tog_{idx}"
+                            self._tl_tog_tags[tog_tag] = (seg_id, default_exp)
+                            t.insert("end", hdr_txt + "\n", (hdr_style, "tl_toggle_base", tog_tag))
+                        else:
+                            t.insert("end", hdr_txt + "\n", (hdr_style,))
+
+                        if expanded and raw_t:
+                            if not done:
+                                all_lines = [ln for ln in raw_t.splitlines() if ln.strip()] or [raw_t]
+                                tail = all_lines[-4:]
+                                clipped = len(all_lines) > 4
+                                joined = "\n".join(tail)
+                                if len(joined) > 300:
+                                    joined = joined[-300:]
+                                    clipped = True
+                                disp_lines = joined.splitlines() or [joined]
+                                if clipped:
+                                    disp_lines[0] = "… " + disp_lines[0].lstrip()
+                                for ln in disp_lines:
+                                    t.insert("end", "▏ ", ("tl_think_body", "tl_think_bar"))
+                                    self._insert_safe_text(t, ln, ("tl_think_body",))
+                                    t.insert("end", "\n", ("tl_think_body",))
+                            else:
+                                all_lines = raw_t.splitlines() or [raw_t]
+                                max_ln, max_ch = 64, 4200
+                                shown_ch = 0
+                                truncated = False
+                                for li, ln in enumerate(all_lines):
+                                    if li >= max_ln or shown_ch >= max_ch:
+                                        truncated = True
+                                        break
+                                    shown_ch += len(ln) + 1
+                                    t.insert("end", "▏ ", ("tl_think_body", "tl_think_bar"))
+                                    self._insert_safe_text(t, ln, ("tl_think_body",))
+                                    t.insert("end", "\n", ("tl_think_body",))
+                                if truncated:
+                                    t.insert("end", "▏ ", ("tl_think_body", "tl_think_bar"))
+                                    t.insert("end", f"…（共 {n_chars} 字，右键可复制完整思考过程）\n", ("tl_think_body", "tl_more_hint"))
+
+                    elif kind == "tool":
+                        title = str(seg.get("title") or seg.get("name") or "执行步骤").strip()
+                        detail = str(seg.get("detail") or "").strip()
+                        output = str(seg.get("output") or "").strip()
+                        status = str(seg.get("status") or "running").strip()
+                        has_det = bool(detail or output)
+                        expanded = bool(self._tl_expand_state.get(seg_id, False)) and has_det
+
+                        g_txt, g_tag = glyph_map.get(status, ("✓ ", "tl_glyph_done"))
+                        if "  " in title:
+                            verb_txt, target_txt = title.split("  ", 1)
+                            verb_txt, target_txt = verb_txt.strip(), target_txt.strip()
+                        else:
+                            verb_txt, target_txt = "步骤", title
+
+                        row_base: tuple[str, ...] = ("tl_tool_row",)
+                        if has_det:
+                            tog_tag = f"tl_tog_{idx}"
+                            self._tl_tog_tags[tog_tag] = (seg_id, False)
+                            row_base = ("tl_tool_row", "tl_toggle_base", tog_tag)
+
+                        t.insert("end", "▏ ", ("tl_tool_row", "tl_proc_rail"))
+                        t.insert("end", g_txt, (*row_base, g_tag))
+                        t.insert("end", f"{verb_txt}  ", (*row_base, "tl_tool_verb"))
+                        self._insert_safe_text(t, target_txt, (*row_base, "tl_tool_target"))
+                        if has_det:
+                            t.insert("end", "  ▾" if expanded else "  ▸", (*row_base, "tl_tool_chev"))
+                        t.insert("end", "\n", row_base)
+
+                        if expanded:
+                            det_lines: list[tuple[str, bool]] = []
+                            if detail:
+                                for ln in detail.splitlines():
+                                    det_lines.append((ln, False))
+                            if output:
+                                if detail:
+                                    det_lines.append(("输出:", True))
+                                for ln in output.splitlines():
+                                    det_lines.append((ln, False))
+                            max_ln, max_ch = 36, 2600
+                            shown_ch = 0
+                            truncated = False
+                            for li, (ln, is_lbl) in enumerate(det_lines):
+                                if li >= max_ln or shown_ch >= max_ch:
+                                    truncated = True
+                                    break
+                                shown_ch += len(ln) + 1
+                                t.insert("end", "▏ ", ("tl_tool_detail", "tl_tool_bar"))
+                                if is_lbl:
+                                    t.insert("end", ln + "\n", ("tl_tool_detail", "tl_tool_out_lbl"))
+                                else:
+                                    self._insert_safe_text(t, ln, ("tl_tool_detail",))
+                                    t.insert("end", "\n", ("tl_tool_detail",))
+                            if truncated:
+                                t.insert("end", "▏ ", ("tl_tool_detail", "tl_tool_bar"))
+                                t.insert("end", f"…（共 {len(det_lines)} 行，右键可复制完整详情）\n", ("tl_tool_detail", "tl_more_hint"))
+
+                    else:
+                        # Intermediate pre-final commentary inside the folded process
+                        raw_note = str(seg.get("text") or "").strip()
+                        if raw_note:
+                            note_lines = [ln for ln in raw_note.splitlines() if ln.strip()]
+                            clipped_note = len(note_lines) > 8
+                            for ln in note_lines[:8]:
+                                t.insert("end", "▏ ", ("tl_proc_note", "tl_proc_rail"))
+                                self._insert_safe_text(t, ln, ("tl_proc_note",))
+                                t.insert("end", "\n", ("tl_proc_note",))
+                            if clipped_note:
+                                t.insert("end", "▏ ", ("tl_proc_clip", "tl_proc_rail"))
+                                t.insert("end", "…\n", ("tl_proc_clip",))
+
+                    seg_end = t.index("end-1c")
+                    t.tag_add(seg_tag, seg_start, seg_end)
+
+        # Final answer section (always shown cleanly below the single process fold!)
+        if final_segs:
+            if process_segs:
+                t.insert("end", "\n", ("tl_seg_gap",))
+            base_idx = len(process_segs)
+            for f_off, seg in enumerate(final_segs):
+                idx = base_idx + f_off
+                seg_tag = f"tl_seg_{idx}"
+                self._tl_seg_tags[seg_tag] = seg
+                seg_start = t.index("end-1c")
+                raw_txt = str(seg.get("text") or "")
+                seg_is_err = bool(seg.get("_is_error"))
+                blocks = () if (seg_is_err and raw_txt.startswith("⚠")) else _parse_markdown_cached(raw_txt)
+                self._render_markdown_into(
+                    t,
+                    raw_txt,
+                    blocks=blocks,
+                    target_w=target_w,
+                    is_error=seg_is_err,
+                    is_streaming=is_streaming,
+                    workdir=workdir,
+                    extra_workdirs=extra_workdirs,
+                    found_images=found_images,
+                    embedded_widgets=self._embedded_widgets,
+                    embedded_syncs=self._embedded_syncs,
+                    clear=False,
+                    finalize=False,
+                )
+                seg_end = t.index("end-1c")
+                t.tag_add(seg_tag, seg_start, seg_end)
+
+        if t.get("end-2c", "end-1c") == "\n":
+            t.delete("end-2c", "end-1c")
+        # Raise `tl_proc_rail` above text-color tags for uniform left-rail tint, and `sel` above all tags!
+        t.tag_raise("tl_proc_rail")
+        t.tag_configure("sel", background=self._sel_bg, foreground="#14181F")
+        t.tag_raise("sel")
+        t.yview_moveto(0.0)
+        t.configure(state="disabled")
+
+        for att in attachments or []:
+            lt = _resolve_target(att, Path(att).name, workdir, extra_workdirs)
+            if lt and lt.kind == "image" and lt.exists and lt.target not in found_images:
+                found_images.append(lt.target)
+        self._render_inline_images(found_images)
+        self._fit_size(target_w)
+
+    def _estimate_timeline_width(
+        self,
+        segs: list[dict],
+        *,
+        is_streaming: bool,
+        proc_header: str = "",
+        final_segs: list[dict] | None = None,
+    ) -> int:
+        # Independent of _tl_expand_state so expanding/collapsing never causes horizontal reflow jump!
+        widest = self.px(320)
+        if proc_header:
+            hw = self._tl_hdr_bold_font.measure(f"▸ {proc_header}") + self.px(44)
+            widest = max(widest, min(self._max_text_w, hw))
+        check_segs = final_segs if (final_segs is not None and final_segs) else segs
+        for seg in check_segs:
+            kind = seg.get("kind")
+            if kind == "text":
+                txt = str(seg.get("text") or "")
+                blocks = _parse_markdown_cached(txt) if txt else ()
+                w = self._estimate_target_width(txt, blocks, is_streaming=is_streaming)
+                widest = max(widest, w)
+            elif kind == "thinking":
+                t_len = len(str(seg.get("text") or ""))
+                if t_len > 30 or not seg.get("done"):
+                    widest = max(widest, min(self._max_text_w, self.px(520)))
+            elif kind == "tool":
+                title = str(seg.get("title") or "")
+                tw = self._tl_code_font.measure(title) + self.px(82)
+                widest = max(widest, min(self._max_text_w, max(self.px(340), tw)))
+                if seg.get("detail") or seg.get("output"):
+                    widest = max(widest, min(self._max_text_w, self.px(520)))
+        if self._rendered_images:
+            widest = max(widest, min(self._max_text_w, self.px(360)))
+        return max(self.px(260), min(self._max_text_w, widest))
 
     def set_content(
         self,
@@ -856,6 +1789,8 @@ class SpeechBubble(ttk.Frame):
         extra_workdirs: list[str] | None = None,
         attachments: list[str] | None = None,
     ) -> None:
+        if self._tl_active:
+            self._deactivate_timeline_view()
         self._max_text_w = max(self.px(180), max_text_w)
         self._raw_content = content or ""
         self._last_render_args = (content, max_text_w, is_error, is_streaming, workdir, extra_workdirs, attachments)
@@ -911,6 +1846,51 @@ class SpeechBubble(ttk.Frame):
         if new_max == self._max_text_w:
             return False
         self._max_text_w = new_max
+        if self._tl_active and self._tl_last_args is not None:
+            eff_segs, _old_w, content, is_error, is_streaming, workdir, extra_workdirs, attachments, meta, timestamp = self._tl_last_args
+            process_segs, final_segs = _split_timeline_process(eff_segs)
+            has_final_output = any(s.get("kind") == "text" and str(s.get("text") or "").strip() for s in final_segs)
+            proc_hdr_txt, _ = (
+                _summarize_process_header(
+                    process_segs,
+                    is_streaming=is_streaming,
+                    has_final_output=has_final_output,
+                    work_sec=_parse_work_seconds(meta, timestamp, is_streaming),
+                )
+                if process_segs
+                else ("", False)
+            )
+            target_w = self._estimate_timeline_width(
+                eff_segs,
+                is_streaming=is_streaming,
+                proc_header=proc_hdr_txt,
+                final_segs=final_segs,
+            )
+            if abs(target_w - self._current_target_w) < 2:
+                return False
+            if self._embedded_widgets and abs(target_w - self._current_target_w) >= self.px(14):
+                self._tl_sig = None
+                self.set_timeline(
+                    eff_segs,
+                    new_max,
+                    content=content,
+                    is_error=is_error,
+                    is_streaming=is_streaming,
+                    workdir=workdir,
+                    extra_workdirs=extra_workdirs,
+                    attachments=attachments,
+                    meta=meta,
+                    timestamp=timestamp,
+                )
+                return True
+            self._current_target_w = target_w
+            self._tl_last_args = (eff_segs, new_max, content, is_error, is_streaming, workdir, extra_workdirs, attachments, meta, timestamp)
+            if self._tl_sig is not None:
+                sig_l = list(self._tl_sig)
+                sig_l[0] = target_w
+                self._tl_sig = tuple(sig_l)
+            self._fit_size(target_w)
+            return True
         is_streaming = bool(self._last_render_args[3]) if self._last_render_args is not None else False
         target_w = self._estimate_target_width(self._last_display_txt, self._last_blocks, is_streaming=is_streaming)
         if self._last_is_voice_full:
@@ -991,7 +1971,7 @@ class SpeechBubble(ttk.Frame):
         self,
         raw: str,
         *,
-        blocks: list[MdBlock],
+        blocks: list[MdBlock] | tuple[MdBlock, ...],
         target_w: int,
         is_error: bool,
         is_streaming: bool,
@@ -999,26 +1979,63 @@ class SpeechBubble(ttk.Frame):
         extra_workdirs: list[str] | None,
         found_images: list[str],
     ) -> None:
-        t = self.text
         self._clear_embedded_widgets()
-        t.configure(state="normal")
-        t.delete("1.0", "end")
-        for tag in list(self._link_targets.keys()):
-            try:
-                t.tag_delete(tag)
-            except tk.TclError:
-                pass
-        self._link_targets.clear()
-        self._inline_photos.clear()
+        self._clear_dynamic_tags()
+        self._render_markdown_into(
+            self.text,
+            raw,
+            blocks=blocks,
+            target_w=target_w,
+            is_error=is_error,
+            is_streaming=is_streaming,
+            workdir=workdir,
+            extra_workdirs=extra_workdirs,
+            found_images=found_images,
+            embedded_widgets=self._embedded_widgets,
+            embedded_syncs=self._embedded_syncs,
+            clear=True,
+            finalize=True,
+        )
+
+    def _render_markdown_into(
+        self,
+        t: tk.Text,
+        raw: str,
+        *,
+        blocks: list[MdBlock] | tuple[MdBlock, ...],
+        target_w: int,
+        is_error: bool,
+        is_streaming: bool,
+        workdir: str,
+        extra_workdirs: list[str] | None,
+        found_images: list[str],
+        embedded_widgets: list[tk.Misc],
+        embedded_syncs: list[Callable[[], bool]],
+        clear: bool = True,
+        finalize: bool = True,
+    ) -> None:
+        if clear:
+            t.configure(state="normal")
+            t.delete("1.0", "end")
 
         if is_error and raw.startswith("⚠"):
             self._insert_safe_text(t, raw, ("err",))
-            t.configure(state="disabled")
+            if not finalize:
+                t.insert("end", "\n", ("err",))
+            else:
+                t.tag_raise("sel")
+                t.yview_moveto(0.0)
+                t.configure(state="disabled")
             return
 
         if not blocks:
             self._insert_inline(t, raw, workdir, extra_workdirs, found_images, is_streaming=is_streaming)
-            t.configure(state="disabled")
+            if not finalize:
+                t.insert("end", "\n")
+            else:
+                t.tag_raise("sel")
+                t.yview_moveto(0.0)
+                t.configure(state="disabled")
             return
 
         embed_w = max(self.px(200), target_w - self.px(6))
@@ -1046,7 +2063,9 @@ class SpeechBubble(ttk.Frame):
                 if is_streaming:
                     t.insert("end", prettify_latex_fallback(blk.text) + "\n", ("codeblock",))
                 else:
-                    card = self._create_math_block_widget(blk.text, embed_w)
+                    card = self._create_math_block_widget(
+                        blk.text, embed_w, parent_text=t, embedded_widgets=embedded_widgets
+                    )
                     if card is not None:
                         t.window_create("end", window=card, pady=self.px(4))
                         t.insert("end", "\n", ("block_embed",))
@@ -1058,7 +2077,10 @@ class SpeechBubble(ttk.Frame):
                     hdr = f"[{blk.lang}]\n" if blk.lang else ""
                     t.insert("end", hdr + blk.text.strip("\n") + "\n", ("codeblock",))
                 else:
-                    card = self._create_code_widget(blk.text, blk.lang, embed_w)
+                    card = self._create_code_widget(
+                        blk.text, blk.lang, embed_w,
+                        parent_text=t, embedded_widgets=embedded_widgets, embedded_syncs=embedded_syncs,
+                    )
                     t.window_create("end", window=card, pady=self.px(4))
                     t.insert("end", "\n", ("block_embed",))
 
@@ -1070,7 +2092,10 @@ class SpeechBubble(ttk.Frame):
                         row_txt = " | ".join(_strip_md_syntax_for_measure(c) for c in row)
                         t.insert("end", row_txt + "\n", ("bold",) if r_i == 0 else ("codeblock",))
                 else:
-                    tbl = self._create_table_widget(blk, embed_w, workdir, extra_workdirs, found_images)
+                    tbl = self._create_table_widget(
+                        blk, embed_w, workdir, extra_workdirs, found_images,
+                        parent_text=t, embedded_widgets=embedded_widgets,
+                    )
                     t.window_create("end", window=tbl, pady=self.px(4))
                     t.insert("end", "\n", ("block_embed",))
 
@@ -1105,9 +2130,13 @@ class SpeechBubble(ttk.Frame):
                 )
                 t.insert("end", "\n", ("para",))
 
-        if t.get("end-2c", "end-1c") == "\n":
-            t.delete("end-2c", "end-1c")
-        t.configure(state="disabled")
+        if finalize:
+            if t.get("end-2c", "end-1c") == "\n":
+                t.delete("end-2c", "end-1c")
+            # Raise `sel` AFTER dynamic `link_*` tags were added so selection highlight always wins!
+            t.tag_raise("sel")
+            t.yview_moveto(0.0)
+            t.configure(state="disabled")
 
     def _get_hr_photo(self, width: int) -> tk.PhotoImage:
         """Zero-HWND cached 1px horizontal rule image (eliminates nested Frame HWNDs inside tk.Text)."""
@@ -1163,7 +2192,16 @@ class SpeechBubble(ttk.Frame):
         if pos < len(clean):
             t.insert("end", clean[pos:], tags)
 
-    def _create_math_block_widget(self, expr: str, width: int) -> tk.Frame | None:
+    def _create_math_block_widget(
+        self,
+        expr: str,
+        width: int,
+        *,
+        parent_text: tk.Text | None = None,
+        embedded_widgets: list[tk.Misc] | None = None,
+    ) -> tk.Frame | None:
+        host_txt = parent_text if parent_text is not None else self.text
+        ew_list = embedded_widgets if embedded_widgets is not None else self._embedded_widgets
         is_right = self.side == "right"
         card_bg = "#8AE35E" if is_right else "#F8FAFC"
         border_col = "#73CC49" if is_right else "#E2E8F0"
@@ -1186,7 +2224,7 @@ class SpeechBubble(ttk.Frame):
         pad_y = self.px(8)
         card_h = max(self.px(30), img_h + pad_y * 2 + 2)
         card = tk.Frame(
-            self.text,
+            host_txt,
             bg=card_bg,
             highlightbackground=border_col,
             highlightthickness=1,
@@ -1210,13 +2248,25 @@ class SpeechBubble(ttk.Frame):
         card.bind("<Button-3>", _on_rclick)
         lbl.bind("<Button-3>", _on_rclick)
         Tooltip(lbl, "右键可复制原始 LaTeX 公式")
-        self._embedded_widgets.append(card)
+        ew_list.append(card)
         if self._on_attach_wheel is not None:
             self._on_attach_wheel(card)
             self._on_attach_wheel(lbl)
         return card
 
-    def _create_code_widget(self, code_text: str, lang: str, width: int) -> tk.Frame:
+    def _create_code_widget(
+        self,
+        code_text: str,
+        lang: str,
+        width: int,
+        *,
+        parent_text: tk.Text | None = None,
+        embedded_widgets: list[tk.Misc] | None = None,
+        embedded_syncs: list[Callable[[], bool]] | None = None,
+    ) -> tk.Frame:
+        host_txt = parent_text if parent_text is not None else self.text
+        ew_list = embedded_widgets if embedded_widgets is not None else self._embedded_widgets
+        es_list = embedded_syncs if embedded_syncs is not None else self._embedded_syncs
         is_right = self.side == "right"
         card_bg = "#86E15A" if is_right else "#F6F8FA"
         hdr_bg = "#7BD64F" if is_right else "#EDF1F7"
@@ -1227,7 +2277,7 @@ class SpeechBubble(ttk.Frame):
 
         clean_code = _VS_STRIP_RE.sub("", code_text.strip("\n"))
         card = tk.Frame(
-            self.text,
+            host_txt,
             bg=card_bg,
             highlightbackground=border_col,
             highlightthickness=1,
@@ -1297,15 +2347,20 @@ class SpeechBubble(ttk.Frame):
             pady=0,
             spacing1=self.px(1),
             spacing2=self.px(2),
-            selectbackground="#78D64B" if is_right else "#D9ECFF",
+            selectbackground="#78D64B" if is_right else "#CCE4FF",
             selectforeground="#14181F",
+            inactiveselectbackground="#78D64B" if is_right else "#CCE4FF",
             cursor="xterm",
             takefocus=False,
         )
         code_box.pack(fill="both", expand=True)
         code_box.insert("1.0", clean_code)
+        code_box.tag_raise("sel")
         code_box.configure(state="disabled")
-        code_box.bind("<Button-3>", lambda e, w=code_box, raw_c=clean_code: self._on_embedded_text_right_click(e, w, raw_c))
+        self._bind_selectable_text(
+            code_box,
+            on_rclick=lambda e, w=code_box, raw_c=clean_code: self._on_embedded_text_right_click(e, w, raw_c),
+        )
 
         def _sync_code_h() -> bool:
             if not code_box.winfo_exists() or not body_host.winfo_exists():
@@ -1322,8 +2377,8 @@ class SpeechBubble(ttk.Frame):
                 pass
             return False
 
-        self._embedded_widgets.append(card)
-        self._embedded_syncs.append(_sync_code_h)
+        ew_list.append(card)
+        es_list.append(_sync_code_h)
         if self._on_attach_wheel is not None:
             self._on_attach_wheel(card)
         return card
@@ -1506,8 +2561,13 @@ class SpeechBubble(ttk.Frame):
         workdir: str,
         extra_workdirs: list[str] | None,
         found_images: list[str],
+        *,
+        parent_text: tk.Text | None = None,
+        embedded_widgets: list[tk.Misc] | None = None,
     ) -> tk.Canvas:
-        """Render a crisp GFM Markdown table on a single deterministic tk.Canvas (fast & zero height-bug)."""
+        """Render a crisp GFM Markdown table on a single deterministic tk.Canvas with drag-selection & Ctrl+C."""
+        host_txt = parent_text if parent_text is not None else self.text
+        ew_list = embedded_widgets if embedded_widgets is not None else self._embedded_widgets
         is_right = self.side == "right"
         border_col = "#6CC642" if is_right else "#D8DEE6"
         hdr_bg = "#80DC54" if is_right else "#F1F5F9"
@@ -1519,6 +2579,7 @@ class SpeechBubble(ttk.Frame):
         mention_fg = "#0B532B" if is_right else "#0A66C2"
         code_bg = "#7BD64F" if is_right else "#EEF2F6"
         code_fg = "#124116" if is_right else "#1E293B"
+        sel_bg = self._sel_bg
 
         col_count = max(1, len(blk.headers))
         all_rows = [blk.headers, *blk.rows]
@@ -1576,7 +2637,7 @@ class SpeechBubble(ttk.Frame):
             total_h += row_h
 
         cv = tk.Canvas(
-            self.text,
+            host_txt,
             width=table_w,
             height=total_h,
             bg=row_bg_a,
@@ -1594,20 +2655,20 @@ class SpeechBubble(ttk.Frame):
             "mention": self._table_bold_font,
             "strike": self._table_font,
         }
-        cell_rects: list[tuple[int, int, int, int, str]] = []
+        cell_rects: list[tuple[int, int, int, int, int, int, str]] = []
         link_items: dict[int, LinkTarget] = {}
         y = 1
 
         for r_idx, (row_h, row_wrapped) in enumerate(laid_out):
             is_hdr = r_idx == 0
             bg = hdr_bg if is_hdr else (row_bg_a if (r_idx % 2 == 1) else row_bg_b)
-            cv.create_rectangle(1, y, table_w - 1, y + row_h, fill=bg, outline="")
+            cv.create_rectangle(1, y, table_w - 1, y + row_h, fill=bg, outline="", tags=("tbl_bg",))
 
             x = 1
             for c_idx, wlines in enumerate(row_wrapped):
                 cw = col_widths[c_idx]
                 raw_cell = all_rows[r_idx][c_idx] if c_idx < len(all_rows[r_idx]) else ""
-                cell_rects.append((x, y, x + cw, y + row_h, raw_cell))
+                cell_rects.append((r_idx, c_idx, x, y, x + cw, y + row_h, raw_cell))
                 align = blk.alignments[c_idx] if c_idx < len(blk.alignments) else "left"
 
                 ly = y + pad_y
@@ -1630,6 +2691,7 @@ class SpeechBubble(ttk.Frame):
                                 ly + line_h - self.px(2),
                                 fill=code_bg,
                                 outline="",
+                                tags=("tbl_bg",),
                             )
                             cv.create_text(
                                 lx + self.px(2),
@@ -1638,6 +2700,7 @@ class SpeechBubble(ttk.Frame):
                                 font=fnt,
                                 fill=code_fg,
                                 anchor="w",
+                                tags=("tbl_fg",),
                             )
                         elif style == "link" and lt is not None:
                             item_id = cv.create_text(
@@ -1647,7 +2710,7 @@ class SpeechBubble(ttk.Frame):
                                 font=fnt,
                                 fill=link_fg,
                                 anchor="w",
-                                tags=("tbl_link",),
+                                tags=("tbl_link", "tbl_fg"),
                             )
                             link_items[item_id] = lt
                         else:
@@ -1661,23 +2724,24 @@ class SpeechBubble(ttk.Frame):
                                 font=fnt,
                                 fill=col_fg,
                                 anchor="w",
+                                tags=("tbl_fg",),
                             )
                             if style == "strike":
                                 mid_y = ly + line_h // 2
-                                cv.create_line(lx, mid_y, lx + seg_w, mid_y, fill="#6B7280", width=1)
+                                cv.create_line(lx, mid_y, lx + seg_w, mid_y, fill="#6B7280", width=1, tags=("tbl_fg",))
                         lx += seg_w
                     ly += line_h
 
                 x += cw
                 if c_idx < col_count - 1:
-                    cv.create_line(x, y, x, y + row_h, fill=border_col, width=1)
+                    cv.create_line(x, y, x, y + row_h, fill=border_col, width=1, tags=("tbl_fg",))
 
             y += row_h
             if r_idx < len(laid_out) - 1:
-                cv.create_line(1, y, table_w - 1, y, fill=border_col, width=1)
+                cv.create_line(1, y, table_w - 1, y, fill=border_col, width=1, tags=("tbl_fg",))
 
         # Crisp 1px outer border
-        cv.create_rectangle(0, 0, table_w - 1, total_h - 1, outline=border_col, width=1)
+        cv.create_rectangle(0, 0, table_w - 1, total_h - 1, outline=border_col, width=1, tags=("tbl_fg",))
 
         # Build Markdown text of this table for convenient right-click copy
         md_lines = [
@@ -1687,6 +2751,13 @@ class SpeechBubble(ttk.Frame):
         ]
         table_md = "\n".join(md_lines)
 
+        sel_state: dict = {
+            "anchor_xy": None,
+            "anchor_rc": None,
+            "dragged": False,
+            "span": None,  # (r0, r1, c0, c1)
+        }
+
         def _hit_link(ev) -> LinkTarget | None:
             ids = cv.find_overlapping(ev.x - 2, ev.y - 2, ev.x + 2, ev.y + 2)
             for iid in reversed(ids):
@@ -1694,10 +2765,68 @@ class SpeechBubble(ttk.Frame):
                     return link_items[iid]
             return None
 
-        def _on_motion(ev) -> None:
-            cv.configure(cursor="hand2" if _hit_link(ev) is not None else "arrow")
+        def _hit_cell(px_x: int, px_y: int) -> tuple[int, int] | None:
+            for r_i, c_i, x0, y0, x1, y1, _txt in cell_rects:
+                if x0 <= px_x <= x1 and y0 <= px_y <= y1:
+                    return (r_i, c_i)
+            return None
 
-        def _on_left_click(ev) -> str | None:
+        def _paint_selection(span: tuple[int, int, int, int] | None) -> None:
+            cv.delete("tbl_sel")
+            if span is None:
+                return
+            r_lo, r_hi, c_lo, c_hi = span
+            for r_i, c_i, x0, y0, x1, y1, _txt in cell_rects:
+                if r_lo <= r_i <= r_hi and c_lo <= c_i <= c_hi:
+                    cv.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1, fill=sel_bg, outline="", tags=("tbl_sel",))
+            cv.tag_raise("tbl_fg")
+
+        def _selected_tsv() -> str:
+            span = sel_state["span"]
+            if span is None:
+                return ""
+            r_lo, r_hi, c_lo, c_hi = span
+            rows_out: list[str] = []
+            for r_i in range(r_lo, r_hi + 1):
+                vals: list[str] = []
+                for c_i in range(c_lo, c_hi + 1):
+                    raw_c = all_rows[r_i][c_i] if (r_i < len(all_rows) and c_i < len(all_rows[r_i])) else ""
+                    vals.append(_strip_md_syntax_for_measure(raw_c).strip())
+                rows_out.append("\t".join(vals))
+            return "\n".join(rows_out)
+
+        def _on_motion(ev) -> None:
+            cv.configure(cursor="hand2" if _hit_link(ev) is not None else "xterm")
+
+        def _on_press(ev) -> None:
+            cv.focus_set()
+            sel_state["anchor_xy"] = (ev.x, ev.y)
+            sel_state["anchor_rc"] = _hit_cell(ev.x, ev.y)
+            sel_state["dragged"] = False
+            sel_state["span"] = None
+            _paint_selection(None)
+
+        def _on_drag(ev) -> None:
+            anc_xy = sel_state["anchor_xy"]
+            anc_rc = sel_state["anchor_rc"]
+            if anc_xy is None or anc_rc is None:
+                return
+            if not sel_state["dragged"]:
+                if abs(ev.x - anc_xy[0]) < 4 and abs(ev.y - anc_xy[1]) < 4:
+                    return
+                sel_state["dragged"] = True
+            cur_rc = _hit_cell(max(1, min(table_w - 2, ev.x)), max(1, min(total_h - 2, ev.y))) or anc_rc
+            span = (min(anc_rc[0], cur_rc[0]), max(anc_rc[0], cur_rc[0]), min(anc_rc[1], cur_rc[1]), max(anc_rc[1], cur_rc[1]))
+            if span != sel_state["span"]:
+                sel_state["span"] = span
+                _paint_selection(span)
+
+        def _on_release(ev) -> str | None:
+            was_drag = sel_state["dragged"]
+            sel_state["anchor_xy"] = None
+            sel_state["anchor_rc"] = None
+            if was_drag:
+                return "break"
             lt = _hit_link(ev)
             if lt is None:
                 return None
@@ -1712,17 +2841,27 @@ class SpeechBubble(ttk.Frame):
                 self._on_notify(f"未找到本地文件：{lt.target}", "warning")
             return "break"
 
+        def _on_copy_tbl(_ev=None) -> str | None:
+            txt_sel = _selected_tsv()
+            if txt_sel:
+                self._on_copy_text(txt_sel)
+                return "break"
+            return None
+
         def _on_right_click(ev) -> str:
             lt = _hit_link(ev)
             if lt is not None:
                 self._show_path_menu(ev, lt)
                 return "break"
             hit_cell = ""
-            for x0, y0, x1, y1, txt in cell_rects:
+            for _ri, _ci, x0, y0, x1, y1, txt in cell_rects:
                 if x0 <= ev.x <= x1 and y0 <= ev.y <= y1:
                     hit_cell = txt
                     break
             menu = ThemedMenu(self, tearoff=False)
+            sel_txt = _selected_tsv()
+            if sel_txt:
+                menu.add_command(label="复制选中单元格", command=lambda s=sel_txt: self._on_copy_text(s))
             if hit_cell:
                 menu.add_command(label="复制单元格内容", command=lambda s=hit_cell: self._on_copy_text(s))
             menu.add_command(label="复制整张表格 (Markdown)", command=lambda s=table_md: self._on_copy_text(s))
@@ -1731,10 +2870,14 @@ class SpeechBubble(ttk.Frame):
             return "break"
 
         cv.bind("<Motion>", _on_motion)
-        cv.bind("<Button-1>", _on_left_click)
+        cv.bind("<ButtonPress-1>", _on_press)
+        cv.bind("<B1-Motion>", _on_drag)
+        cv.bind("<ButtonRelease-1>", _on_release)
+        cv.bind("<Control-c>", _on_copy_tbl)
+        cv.bind("<Control-C>", _on_copy_tbl)
         cv.bind("<Button-3>", _on_right_click)
 
-        self._embedded_widgets.append(cv)
+        ew_list.append(cv)
         if self._on_attach_wheel is not None:
             self._on_attach_wheel(cv)
         return cv
@@ -1989,11 +3132,27 @@ class SpeechBubble(ttk.Frame):
             pass
         return None
 
-    def _on_link_base_click(self, event, widget: tk.Text) -> str | None:
+    def _on_link_base_press(self, event, widget: tk.Text) -> None:
         tn = self._find_link_tag(widget, event)
         if tn is not None:
-            return self._on_link_click(tn)
+            self._link_press_info = (event.x_root, event.y_root, tn, widget)
+        else:
+            self._link_press_info = None
         return None
+
+    def _on_link_base_release(self, event, widget: tk.Text) -> str | None:
+        info = self._link_press_info
+        self._link_press_info = None
+        if info is None or info[3] is not widget:
+            return None
+        if abs(event.x_root - info[0]) > 4 or abs(event.y_root - info[1]) > 4:
+            return None
+        try:
+            if widget.get("sel.first", "sel.last"):
+                return None
+        except tk.TclError:
+            pass
+        return self._on_link_click(info[2])
 
     def _on_link_base_rclick(self, event, widget: tk.Text) -> str | None:
         tn = self._find_link_tag(widget, event)
@@ -2029,21 +3188,72 @@ class SpeechBubble(ttk.Frame):
             self._show_path_menu(event, lt)
         return "break"
 
-    def _on_text_right_click(self, event) -> str | None:
+    def _on_text_right_click(self, event, widget: tk.Text | None = None) -> str | None:
+        w = widget if widget is not None else self.text
+        idx = w.index(f"@{event.x},{event.y}")
+        hit_tags = w.tag_names(idx)
         # Let specific link tags handle their own menu if pointer is on a link
-        idx = self.text.index(f"@{event.x},{event.y}")
-        for tg in self.text.tag_names(idx):
+        for tg in hit_tags:
             if tg in self._link_targets:
                 self._show_path_menu(event, self._link_targets[tg])
                 return "break"
 
         menu = ThemedMenu(self, tearoff=False)
         try:
-            selected = self.text.get("sel.first", "sel.last")
+            selected = w.get("sel.first", "sel.last")
         except tk.TclError:
             selected = ""
         if selected:
             menu.add_command(label="复制选中内容", command=lambda s=selected: self._on_copy_text(s))
+
+        # Context-aware timeline segment actions (thinking / tool steps)
+        hit_seg: dict | None = None
+        for tg in hit_tags:
+            if tg in self._tl_seg_tags:
+                hit_seg = self._tl_seg_tags[tg]
+                break
+        if hit_seg is not None:
+            kind = hit_seg.get("kind")
+            seg_id = str(hit_seg.get("id") or "")
+            if kind == "thinking":
+                t_val = str(hit_seg.get("text") or "").strip()
+                if t_val:
+                    done = bool(hit_seg.get("done", False))
+                    cur_exp = bool(self._tl_expand_state.get(seg_id, not done))
+                    menu.add_command(
+                        label="收起思考过程" if cur_exp else "展开思考过程",
+                        command=lambda sid=seg_id, d=not done: self._toggle_tl_segment(sid, d),
+                    )
+                    menu.add_command(label="复制完整思考过程", command=lambda s=t_val: self._on_copy_text(s))
+                    menu.add_separator()
+            elif kind == "tool":
+                detail = str(hit_seg.get("detail") or "").strip()
+                output = str(hit_seg.get("output") or "").strip()
+                title = str(hit_seg.get("title") or "").strip()
+                first_line = detail.splitlines()[0].strip() if detail else ""
+                if first_line and len(first_line) <= 260:
+                    p = Path(first_line)
+                    try:
+                        if p.exists():
+                            menu.add_command(label="打开文件夹" if p.is_dir() else "打开文件", command=lambda fp=str(p): self._open_or_warn(fp))
+                            menu.add_command(label="打开所在文件夹", command=lambda fp=str(p): self._reveal_or_warn(fp))
+                            menu.add_separator()
+                    except OSError:
+                        pass
+                parts = [p for p in (detail, ("输出:\n" + output) if (detail and output) else output) if p]
+                comb = "\n\n".join(parts)
+                if comb:
+                    cur_exp = bool(self._tl_expand_state.get(seg_id, False))
+                    menu.add_command(
+                        label="收起步骤详情" if cur_exp else "展开步骤详情",
+                        command=lambda sid=seg_id: self._toggle_tl_segment(sid, False),
+                    )
+                if title:
+                    menu.add_command(label="复制步骤标题", command=lambda s=title: self._on_copy_text(s))
+                if comb:
+                    menu.add_command(label="复制步骤详情", command=lambda s=comb: self._on_copy_text(s))
+                menu.add_separator()
+
         menu.add_command(label="复制整条消息", command=lambda: self._on_copy_text(self._raw_content))
         menu.tk_popup(event.x_root, event.y_root)
         return "break"
@@ -2080,23 +3290,40 @@ class SpeechBubble(ttk.Frame):
         if not reveal_in_explorer(path):
             self._on_notify(f"找不到路径：{path}", "warning")
 
-    def _fit_size(self, target_w: int) -> None:
-        rendered = self.text.get("1.0", "end-1c")
-        lines = rendered.splitlines() or ["…"]
+    def _fit_text_widget_size(
+        self,
+        host: tk.Frame,
+        tw: tk.Text,
+        target_w: int,
+        embedded_widgets: list[tk.Misc],
+    ) -> None:
         line_h = self._body_linespace + self.px(5)
+        # Fast exact measurement when already mapped at the same width (eliminates 1-frame overshoot jitter!)
+        if tw.winfo_ismapped() and tw.winfo_width() >= self.px(32) and not embedded_widgets and abs(host.winfo_width() - target_w) <= 2:
+            try:
+                ypix = int(tw.tk.call(tw._w, "count", "-update", "-ypixels", "1.0", "end"))
+                if ypix > 0:
+                    exact_h = max(line_h, ypix + self.px(6))
+                    host.configure(width=target_w, height=exact_h)
+                    tw.yview_moveto(0.0)
+                    return
+            except Exception:
+                pass
+        rendered = tw.get("1.0", "end-1c")
+        lines = rendered.splitlines() or ["…"]
         est_lines = 0
         em = self._em_px
         ascii_w = em * 0.56
-        tw = max(1.0, float(target_w))
+        tw_px = max(1.0, float(target_w))
         for line in lines:
             if not line:
                 est_lines += 1
             else:
                 n = len(line)
                 est_w = sum(em if ord(ch) > 127 else ascii_w for ch in line) if n <= 240 else n * (em * 0.72)
-                est_lines += max(1, int((est_w + tw - 1) // tw))
+                est_lines += max(1, int((est_w + tw_px - 1) // tw_px))
         embed_h = 0
-        for ew in self._embedded_widgets:
+        for ew in embedded_widgets:
             try:
                 eh = ew.winfo_reqheight()
                 if eh > 1:
@@ -2104,7 +3331,14 @@ class SpeechBubble(ttk.Frame):
             except Exception:
                 pass
         est_h = max(line_h, est_lines * line_h + embed_h + self.px(8))
-        self.text_host.configure(width=target_w, height=est_h)
+        host.configure(width=target_w, height=est_h)
+        try:
+            tw.yview_moveto(0.0)
+        except Exception:
+            pass
+
+    def _fit_size(self, target_w: int) -> None:
+        self._fit_text_widget_size(self.text_host, self.text, target_w, self._embedded_widgets)
 
     def _sync_exact_height(self) -> bool | None:
         """Report whether the estimated height changed, or None if not yet measurable."""
@@ -2129,6 +3363,7 @@ class SpeechBubble(ttk.Frame):
                 display_lines = max(1, int(res))
                 if display_lines > 1:
                     exact_h = display_lines * line_h + self.px(6)
+            self.text.yview_moveto(0.0)
             if abs(self.text_host.winfo_reqheight() - exact_h) > 1:
                 self.text_host.configure(height=exact_h)
                 return True
@@ -2386,10 +3621,12 @@ class ChatMessageArea(ttk.Frame):
         on_open_image: Callable[[str], None],
         on_notify: Callable[[str, str], None],
         on_open_team_config: Callable[[], None] | None = None,
+        on_employee_menu: Callable[[str, int, int], str] | None = None,
         **kwargs,
     ) -> None:
         super().__init__(master, **kwargs)
         self.on_mention_employee = on_mention_employee
+        self.on_employee_menu = on_employee_menu
         self.on_copy_text = on_copy_text
         self.on_retry_message = on_retry_message
         self.on_open_image = on_open_image
@@ -2416,6 +3653,10 @@ class ChatMessageArea(ttk.Frame):
             "table": tkfont.Font(root=self, family="Microsoft YaHei UI", size=9),
             "table_bold": tkfont.Font(root=self, family="Microsoft YaHei UI", size=9, weight="bold"),
             "table_code": tkfont.Font(root=self, family="Consolas", size=8),
+            "tl_hdr": tkfont.Font(root=self, family="Microsoft YaHei UI", size=8),
+            "tl_hdr_bold": tkfont.Font(root=self, family="Microsoft YaHei UI", size=8, weight="bold"),
+            "tl_think_body": tkfont.Font(root=self, family="Microsoft YaHei UI", size=9),
+            "tl_code": tkfont.Font(root=self, family="Consolas", size=8),
             "emoji": tkfont.Font(root=self, family="Segoe UI Emoji", size=10),
         }
         self._copy_icon = vector_icon(self, "copy", self.px(13), color="#8C939E")
@@ -2477,6 +3718,7 @@ class ChatMessageArea(ttk.Frame):
         self._materialized_rows: list[_MessageRow] = []
         self._expanded_voice_msgs: set[str] = set()
         self._expanded_tool_msgs: set[str] = set()
+        self._tl_expand_states: dict[str, dict[str, bool]] = {}
         self._touch_seq: int = 0
         self._empty_win_id: int | None = None
         self._empty_widget: tk.Widget | None = None
@@ -2503,7 +3745,7 @@ class ChatMessageArea(ttk.Frame):
 
         self._wheel_tag = f"ChatWheel{id(self)}"
         self.bind_class(self._wheel_tag, "<MouseWheel>", self._on_wheel)
-        self.canvas.bind("<MouseWheel>", self._on_wheel)
+        self._attach_wheel(self)
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.bind("<Destroy>", self._cleanup, add="+")
 
@@ -2581,7 +3823,34 @@ class ChatMessageArea(ttk.Frame):
         h = self.px(58) + max(1, est_lines) * line_h
         if is_voice_reply:
             h += self.px(54)
-        if msg.tool_events:
+        if msg.timeline and msg.sender_type == "agent" and not is_voice_reply:
+            exp_map = self._tl_expand_states.get(msg.id) or {}
+            proc_segs, fin_segs = _split_timeline_process(
+                [s for s in msg.timeline if isinstance(s, dict) and s.get("kind") in ("thinking", "tool", "text")]
+            )
+            if proc_segs:
+                has_fin = any(s.get("kind") == "text" and str(s.get("text") or "").strip() for s in fin_segs)
+                is_live_p = (msg.status == "streaming") and not has_fin
+                p_key = "_proc_live" if is_live_p else "_proc_done"
+                p_open = bool(exp_map.get(p_key, is_live_p))
+                tl_extra = self.px(30)
+                if p_open:
+                    shown = proc_segs[-6:] if (is_live_p and len(proc_segs) > 7 and not exp_map.get("_proc_live_all")) else proc_segs
+                    for seg in shown:
+                        k = seg.get("kind")
+                        sid = str(seg.get("id") or "")
+                        if k == "thinking":
+                            tl_extra += self.px(24)
+                            if exp_map.get(sid, not seg.get("done")):
+                                tl_extra += self.px(88)
+                        elif k == "tool":
+                            tl_extra += self.px(23)
+                            if exp_map.get(sid, False):
+                                tl_extra += self.px(100)
+                        else:
+                            tl_extra += self.px(28)
+                h += tl_extra
+        elif msg.tool_events:
             h += self.px(28)
             if msg.id in self._expanded_tool_msgs:
                 h += min(self.px(190), len(msg.tool_events) * self.px(20) + self.px(18))
@@ -2640,6 +3909,7 @@ class ChatMessageArea(ttk.Frame):
         self._materialized_rows.clear()
         self._expanded_voice_msgs.clear()
         self._expanded_tool_msgs.clear()
+        self._tl_expand_states.clear()
         self._messages_cache.clear()
         self._total_h = 0
         self._last_yview = ("", "")
@@ -2839,16 +4109,30 @@ class ChatMessageArea(ttk.Frame):
             row.bubble.recolor(ERROR_BUBBLE, ERROR_BORDER)
         elif msg.sender_type == "agent":
             row.bubble.recolor(AGENT_BUBBLE, AGENT_BORDER)
-        row.bubble.set_tool_events(msg.tool_events)
-        row.bubble.set_content(
-            msg.content,
-            self._max_bubble_width(),
-            is_error=(msg.status == "error"),
-            is_streaming=(msg.status == "streaming"),
-            workdir=self._workdir,
-            extra_workdirs=self._extra_workdirs,
-            attachments=msg.attachments,
-        )
+        if msg.timeline and msg.sender_type == "agent":
+            row.bubble.set_timeline(
+                msg.timeline,
+                self._max_bubble_width(),
+                content=msg.content,
+                is_error=(msg.status == "error"),
+                is_streaming=(msg.status == "streaming"),
+                workdir=self._workdir,
+                extra_workdirs=self._extra_workdirs,
+                attachments=msg.attachments,
+                meta=msg.meta,
+                timestamp=msg.timestamp,
+            )
+        else:
+            row.bubble.set_tool_events(msg.tool_events)
+            row.bubble.set_content(
+                msg.content,
+                self._max_bubble_width(),
+                is_error=(msg.status == "error"),
+                is_streaming=(msg.status == "streaming"),
+                workdir=self._workdir,
+                extra_workdirs=self._extra_workdirs,
+                attachments=msg.attachments,
+            )
         if row.status_var is not None:
             if msg.status == "streaming":
                 row.status_var.set("● 生成中…")
@@ -2989,6 +4273,10 @@ class ChatMessageArea(ttk.Frame):
             )
             name_lbl.pack(side="left")
             name_lbl.bind("<Button-1>", lambda _e, name=msg.sender_name: self.on_mention_employee(name))
+            if self.on_employee_menu and emp and eng != "custom":
+                for widget in (av_lbl, name_lbl):
+                    widget.bind("<Button-3>", lambda ev, eid=emp.id:
+                                self.on_employee_menu(eid, ev.x_root, ev.y_root))
 
             badge = tk.Label(
                 header,
@@ -3034,17 +4322,20 @@ class ChatMessageArea(ttk.Frame):
                     self._expanded_voice_msgs.add(r.msg_id)
                 else:
                     self._expanded_voice_msgs.discard(r.msg_id)
-                r.synced_once = False
-                self._schedule_layout()
 
             def _on_toggle_tool(expanded: bool, r: _MessageRow = row) -> None:
                 if expanded:
                     self._expanded_tool_msgs.add(r.msg_id)
                 else:
                     self._expanded_tool_msgs.discard(r.msg_id)
-                r.synced_once = False
-                self._schedule_layout()
 
+            def _on_tl_layout(r: _MessageRow = row) -> None:
+                self.reconcile_row_now(r)
+
+            def _on_atomic_row(mutate_fn: Callable[[], None], r: _MessageRow = row) -> None:
+                self.reconcile_row_now(r, mutate_fn)
+
+            tl_state = self._tl_expand_states.setdefault(msg.id, {})
             is_err = msg.status == "error"
             bubble = SpeechBubble(
                 col,
@@ -3065,21 +4356,38 @@ class ChatMessageArea(ttk.Frame):
                 on_toggle_voice_expand=_on_toggle_voice,
                 tool_expanded=(msg.id in self._expanded_tool_msgs),
                 on_toggle_tool_expand=_on_toggle_tool,
+                timeline_expand_state=tl_state,
+                on_timeline_layout_changed=_on_tl_layout,
+                on_atomic_update=_on_atomic_row,
                 body_linespace=self._body_linespace,
                 code_linespace=self._code_linespace,
                 em_px=self._em_px,
             )
             bubble.pack(anchor="w")
-            bubble.set_tool_events(msg.tool_events)
-            bubble.set_content(
-                msg.content,
-                max_w,
-                is_error=is_err,
-                is_streaming=(msg.status == "streaming"),
-                workdir=self._workdir,
-                extra_workdirs=self._extra_workdirs,
-                attachments=msg.attachments,
-            )
+            if msg.timeline:
+                bubble.set_timeline(
+                    msg.timeline,
+                    max_w,
+                    content=msg.content,
+                    is_error=is_err,
+                    is_streaming=(msg.status == "streaming"),
+                    workdir=self._workdir,
+                    extra_workdirs=self._extra_workdirs,
+                    attachments=msg.attachments,
+                    meta=msg.meta,
+                    timestamp=msg.timestamp,
+                )
+            else:
+                bubble.set_tool_events(msg.tool_events)
+                bubble.set_content(
+                    msg.content,
+                    max_w,
+                    is_error=is_err,
+                    is_streaming=(msg.status == "streaming"),
+                    workdir=self._workdir,
+                    extra_workdirs=self._extra_workdirs,
+                    attachments=msg.attachments,
+                )
 
             row.outer = outer
             row.bubble = bubble
@@ -3299,6 +4607,57 @@ class ChatMessageArea(ttk.Frame):
         self._recompute_offsets_from(0)
         self._apply_scrollregion_and_bar()
         self._sync_visible_rows(measure_mapped=True)
+
+    def reconcile_row_now(self, row: _MessageRow, mutate_fn: Callable[[], None] | None = None) -> None:
+        """Synchronously apply a row toggle/mutation + exact height sync + offset reflow in ONE atomic Win32 paint."""
+        if not self.winfo_exists():
+            return
+        self._pin_bottom = False
+        lock_child_redraw(self.canvas, True)
+        try:
+            if mutate_fn is not None:
+                mutate_fn()
+            if row.outer is None or not row.outer.winfo_exists():
+                return
+            if row.bubble is not None:
+                row.outer.update_idletasks()
+                resized = row.bubble._sync_exact_height()
+                row.synced_once = (resized is not None)
+                if resized:
+                    row.outer.update_idletasks()
+            new_h = max(self.px(34), row.outer.winfo_reqheight())
+            try:
+                idx = self._row_order.index(row)
+            except ValueError:
+                return
+            if abs(new_h - row.height) > 1:
+                row.height = new_h
+                self._recompute_offsets_from(idx)
+                self._apply_scrollregion_and_bar()
+            # Keep the clicked row stationary (zero delta_above jump for row itself!)
+            self._sync_visible_rows(measure_mapped=False)
+            self.canvas.update_idletasks()
+            self._update_jump_btn()
+        finally:
+            lock_child_redraw(self.canvas, False)
+
+    def sync_viewport_now(self) -> None:
+        """Synchronously reconcile viewport height & visible rows (used by atomic composer height commit)."""
+        if not self.winfo_exists():
+            return
+        if self._layout_job is not None:
+            try:
+                self.after_cancel(self._layout_job)
+            except tk.TclError:
+                pass
+            self._layout_job = None
+        h = self.canvas.winfo_height()
+        if h > 20:
+            self._view_h = h
+        if self._row_order:
+            self._apply_scrollregion_and_bar()
+            self._sync_visible_rows(measure_mapped=False)
+            self._update_jump_btn()
 
     def _schedule_layout(self, _event=None) -> None:
         if self._layout_job is None:
@@ -3588,8 +4947,14 @@ class ChatMessageArea(ttk.Frame):
             self._attach_wheel(child)
 
     def _on_wheel(self, event) -> str | None:
-        ch = self._view_h or self.canvas.winfo_height()
-        if self._total_h <= ch:
+        # Quick reconcile if any mounted row has pending unmeasured height so scroll limits are never stale
+        if self._mounted_rows and any(r.win_id is not None and not r.synced_once for r in self._mounted_rows):
+            ch_now = max(1, self.canvas.winfo_height() or self._view_h or self.px(400))
+            dirty = [(idx, r) for idx, r in enumerate(self._row_order) if r.win_id is not None and not r.synced_once]
+            if dirty:
+                self._measure_and_reconcile(dirty, self.canvas.canvasy(0), ch_now)
+        ch = self.canvas.winfo_height() or self._view_h
+        if max(self._total_h, self.canvas._scroll_h) <= ch:
             return None
         self._pin_bottom = False
         self._mark_scrolling()

@@ -10,6 +10,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -64,6 +66,10 @@ public final class MainActivity extends Activity {
     private volatile Uri lastPickedUploadUri = null;
     private volatile String lastPickedUploadConvId = "";
     private boolean hasPaused = false;
+    private ConnectivityManager connectivityManager = null;
+    private ConnectivityManager.NetworkCallback networkCallback = null;
+    private volatile long lastActiveNetHandle = -1L;
+    private volatile long netCallbackRegisteredAtMs = 0L;
     private final ApiClient.SseListener sseListener = new ApiClient.SseListener() {
         @Override
         public void onConnectionState(String mode, String activeUrl) {
@@ -125,7 +131,47 @@ public final class MainActivity extends Activity {
         webView.addJavascriptInterface(new NativeBridge(), "AndroidBridge");
 
         setContentView(webView);
+        registerNetworkWatcher();
         webView.loadUrl("file:///android_asset/ui/index.html");
+    }
+
+    private void registerNetworkWatcher() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+            Network cur = connectivityManager.getActiveNetwork();
+            lastActiveNetHandle = cur != null ? cur.getNetworkHandle() : -1L;
+            netCallbackRegisteredAtMs = System.currentTimeMillis();
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    if (network == null) return;
+                    long handle = network.getNetworkHandle();
+                    long prev = lastActiveNetHandle;
+                    lastActiveNetHandle = handle;
+                    if (System.currentTimeMillis() - netCallbackRegisteredAtMs < 1500L && prev == handle) {
+                        return;
+                    }
+                    if (prev != handle && apiClient != null && apiClient.isPaired()) {
+                        apiClient.onNetworkChanged();
+                    }
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    if (network == null) return;
+                    if (network.getNetworkHandle() == lastActiveNetHandle) {
+                        lastActiveNetHandle = -1L;
+                        if (apiClient != null && apiClient.isPaired()) {
+                            apiClient.onNetworkChanged();
+                        }
+                    }
+                }
+            };
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -162,6 +208,13 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (connectivityManager != null && networkCallback != null) {
+            try {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+            networkCallback = null;
+        }
         if (voiceSpeaker != null) {
             voiceSpeaker.destroy();
         }
@@ -410,9 +463,12 @@ public final class MainActivity extends Activity {
                             || rStr.endsWith("/stop")
                             || rStr.contains("/queue/")
                             || rStr.equals("api/external/open")
-                            || rStr.startsWith("api/employees/");
+                            || rStr.startsWith("api/employees/")
+                            || rStr.startsWith("api/interactions/");
                 }
-                ApiClient.HttpResult r = apiClient.signedRequest(method, route, body, null, 25000, allowPostRetry);
+                int timeoutMs = route != null && route.startsWith("api/employees/") && route.endsWith("/quota")
+                        ? 65000 : 25000;
+                ApiClient.HttpResult r = apiClient.signedRequest(method, route, body, null, timeoutMs, allowPostRetry);
                 JSONObject out = new JSONObject();
                 try {
                     out.put("code", r.code);

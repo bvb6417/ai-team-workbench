@@ -638,6 +638,7 @@ class EmployeeEditorDialog(ResultDialog):
             system_prompt="",
             model=model_val,
             reasoning_effort=effort_val,
+            codex_speed=self._editing.codex_speed if self._editing and eng_key == "codex" else "",
             permission_mode=perm_key,
             enabled=self._editing.enabled if self._editing else True,
             extra_args=self.extra_var.get().strip(),
@@ -890,3 +891,632 @@ class ExternalSessionsDialog(ResultDialog):
                 ).pack(anchor="w", pady=(px(2), 0))
 
         self.scroll.schedule()
+
+
+def _copy_text_sel(w: tk.Text) -> str | None:
+    try:
+        sel = w.get("sel.first", "sel.last")
+    except tk.TclError:
+        return None
+    if sel:
+        try:
+            w.clipboard_clear()
+            w.clipboard_append(sel)
+        except Exception:
+            pass
+        return "break"
+    return None
+
+
+class ToolApprovalDialog(Modal):
+    """Non-blocking interactive tool / command / file-edit approval modal."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        employee_name: str,
+        engine: str,
+        title: str,
+        tool_name: str = "",
+        summary: str = "",
+        detail: str = "",
+        options: list[dict] | None = None,
+        on_resolve: Callable[[dict], None] | None = None,
+    ) -> None:
+        self._on_resolve = on_resolve
+        self._resolved = False
+        self._approval_options = list(options or [
+            {"id": "allow", "label": "允许本次", "kind": "allow", "description": ""},
+            {"id": "allow_session", "label": "本会话允许", "kind": "allow_session", "description": ""},
+            {"id": "deny", "label": "拒绝", "kind": "deny", "description": ""},
+        ])
+        has_detail = bool((detail or "").strip())
+        dlg_h = 440 if has_detail else 260
+        super().__init__(master, f"{employee_name} · {title}", width=580, height=dlg_h)
+        px = lambda n: max(1, round(n * self.scale))
+
+        eng_meta = ENGINE_META.get(engine, ENGINE_META["custom"])
+        hdr = tk.Frame(self.body, bg=PALETTE["bg"])
+        hdr.pack(fill="x", pady=(0, px(8)))
+        tk.Label(
+            hdr,
+            text=eng_meta["short"],
+            bg=eng_meta["tint"],
+            fg=eng_meta["color"],
+            font=("Microsoft YaHei UI", 8, "bold"),
+            padx=px(6),
+            pady=px(2),
+        ).pack(side="left", padx=(0, px(8)))
+        if tool_name:
+            tk.Label(
+                hdr,
+                text=tool_name,
+                bg="#F1F5F9",
+                fg="#334155",
+                font=("Consolas", 9, "bold"),
+                padx=px(7),
+                pady=px(2),
+            ).pack(side="left")
+
+        if summary:
+            tk.Label(
+                self.body,
+                text=summary,
+                bg=PALETTE["bg"],
+                fg=PALETTE["fg"],
+                font=("Microsoft YaHei UI", 10, "bold"),
+                justify="left",
+                anchor="w",
+                wraplength=px(520),
+            ).pack(fill="x", pady=(0, px(8)))
+
+        if has_detail:
+            detail_clean = (detail or "").strip()
+            lines = detail_clean.splitlines() or [""]
+            vis_lines = max(4, min(12, len(lines) + 1))
+            box = tk.Frame(
+                self.body,
+                bg="#F6F8FA",
+                highlightbackground="#DCE3EC",
+                highlightthickness=1,
+            )
+            box.pack(fill="both", expand=True, pady=(0, px(6)))
+            txt = tk.Text(
+                box,
+                bg="#F6F8FA",
+                fg="#1E293B",
+                font=("Consolas", 9),
+                wrap="word",
+                height=vis_lines,
+                borderwidth=0,
+                highlightthickness=0,
+                relief="flat",
+                padx=px(8),
+                pady=px(6),
+                selectbackground="#D9ECFF",
+                selectforeground="#14181F",
+                inactiveselectbackground="#D9ECFF",
+            )
+            bar = ttk.Scrollbar(box, orient="vertical", command=txt.yview)
+            bar._tkwebui_auto_hide = False
+            txt.configure(yscrollcommand=bar.set)
+            txt.pack(side="left", fill="both", expand=True)
+            if len(lines) > vis_lines:
+                bar.pack(side="right", fill="y")
+            txt.insert("1.0", detail_clean)
+            txt.bind("<ButtonPress-1>", lambda _e, w=txt: w.focus_set(), add="+")
+            txt.bind("<Control-c>", lambda _e, w=txt: _copy_text_sel(w))
+            txt.bind("<Control-C>", lambda _e, w=txt: _copy_text_sel(w))
+            txt.configure(state="disabled")
+
+        # Hide default primary/secondary buttons and render engine-provided approval actions cleanly
+        self.primary.pack_forget()
+        self.secondary.pack_forget()
+
+        deny_opts = [o for o in self._approval_options if o.get("kind") in ("deny", "cancel")]
+        allow_opts = [o for o in self._approval_options if o.get("kind") not in ("deny", "cancel")]
+
+        for opt in deny_opts:
+            style_name = "Danger.Outline.TButton" if opt.get("kind") == "cancel" else "TButton"
+            btn = ttk.Button(
+                self.actions,
+                text=opt.get("label") or "拒绝",
+                style=style_name,
+                command=lambda o=opt: self._choose(o),
+                takefocus=False,
+                padding=(px(12), px(5)),
+            )
+            btn.pack(side="left", padx=(0, px(8)))
+            if opt.get("description"):
+                Tooltip(btn, opt["description"])
+
+        # Pack allow buttons right-aligned with the primary allow option rightmost
+        ordered_allows = sorted(
+            allow_opts,
+            key=lambda o: (0 if o.get("kind") == "allow" else 1),
+        )
+        for idx, opt in enumerate(ordered_allows):
+            is_primary = idx == 0
+            btn = ttk.Button(
+                self.actions,
+                text=opt.get("label") or "允许",
+                style="Primary.TButton" if is_primary else "TButton",
+                command=lambda o=opt: self._choose(o),
+                takefocus=False,
+                padding=(px(14), px(5)),
+            )
+            btn.pack(side="right", padx=(px(8), 0))
+            if opt.get("description"):
+                Tooltip(btn, opt["description"])
+
+        self.bind("<Escape>", lambda _e: self.close())
+
+    def finish_show(self):
+        # Never auto-cancel a live approval modal when the desktop window is locked or non-viewable (phone may still respond).
+        if not self._closed and (not self.winfo_viewable() or self.winfo_width() < 20 or self.winfo_height() < 20):
+            self._ready_job = self.after(300, self.finish_show)
+            return
+        return super().finish_show()
+
+    def _choose(self, opt: dict) -> None:
+        if self._resolved:
+            return
+        self._resolved = True
+        cb = self._on_resolve
+        super().close()
+        if cb is not None:
+            cb({
+                "option_id": str(opt.get("id") or ""),
+                "kind": str(opt.get("kind") or "deny"),
+                "label": str(opt.get("label") or ""),
+                "cancelled": False,
+            })
+
+    def close(self) -> None:
+        was_resolved = self._resolved
+        self._resolved = True
+        super().close()
+        if not was_resolved and self._on_resolve is not None:
+            deny_opt = next((o for o in self._approval_options if o.get("kind") == "deny"), None)
+            self._on_resolve({
+                "option_id": str(deny_opt.get("id") if deny_opt else "deny"),
+                "kind": "deny",
+                "label": str(deny_opt.get("label") if deny_opt else "拒绝"),
+                "cancelled": True,
+            })
+
+
+class UserQuestionDialog(Modal):
+    """Non-blocking interactive mid-turn question & option-selection modal."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        employee_name: str,
+        engine: str,
+        title: str = "需要你的确认",
+        questions: list[dict],
+        on_resolve: Callable[[dict], None] | None = None,
+    ) -> None:
+        self._on_resolve = on_resolve
+        self._resolved = False
+        self._questions = list(questions or [])
+        n_q = max(1, len(self._questions))
+        max_opts = max((len(q.get("options") or []) for q in self._questions), default=0)
+        extra_step_h = 46 if n_q > 1 else 0
+        est_h = min(580, max(320, 220 + extra_step_h + max_opts * 58))
+        super().__init__(master, f"{employee_name} · {title}", width=600, height=est_h)
+        px = lambda n: max(1, round(n * self.scale))
+        self._px = px
+
+        self._q_states: list[dict] = []
+        self._q_frames: list[tk.Frame] = []
+        self._step_tabs: list[tuple[tk.Frame, tk.Label, tk.Label]] = []
+        self._cur_step = 0
+        self._step_counter_var = tk.StringVar(value="")
+
+        if n_q > 1:
+            step_bar = tk.Frame(self.shell, bg=PALETTE["bg"])
+            step_bar.pack(before=self.area, fill="x", pady=(0, px(12)))
+            tabs_wrap = tk.Frame(step_bar, bg=PALETTE["bg"])
+            tabs_wrap.pack(side="left", fill="x", expand=True)
+            tk.Label(
+                step_bar,
+                textvariable=self._step_counter_var,
+                bg=PALETTE["bg"],
+                fg="#64748B",
+                font=("Microsoft YaHei UI", 8, "bold"),
+            ).pack(side="right", padx=(px(8), 0))
+            for idx_s, q_s in enumerate(self._questions):
+                raw_h = str(q_s.get("header") or "").strip()
+                lbl_s = raw_h if (raw_h and len(raw_h) <= 10) else (f"{raw_h[:9]}…" if raw_h else f"第{idx_s + 1}题")
+                tab_f = tk.Frame(
+                    tabs_wrap,
+                    bg="#F7F8FA",
+                    highlightbackground="#E2E6ED",
+                    highlightthickness=1,
+                    padx=px(8),
+                    pady=px(3),
+                    cursor="hand2",
+                )
+                tab_f.pack(side="left", padx=(0, px(6)))
+                num_l = tk.Label(
+                    tab_f,
+                    text=str(idx_s + 1),
+                    bg="#E2E6ED",
+                    fg="#475569",
+                    font=("Microsoft YaHei UI", 8, "bold"),
+                    padx=px(4),
+                    cursor="hand2",
+                )
+                num_l.pack(side="left", padx=(0, px(5)))
+                txt_l = tk.Label(
+                    tab_f,
+                    text=lbl_s,
+                    bg="#F7F8FA",
+                    fg="#64748B",
+                    font=("Microsoft YaHei UI", 8, "bold"),
+                    cursor="hand2",
+                )
+                txt_l.pack(side="left")
+                for w in (tab_f, num_l, txt_l):
+                    w.bind("<Button-1>", lambda _e, target=idx_s: self._go_step(target))
+                self._step_tabs.append((tab_f, num_l, txt_l))
+
+        for q_idx, q in enumerate(self._questions):
+            q_frame = tk.Frame(self.body, bg=PALETTE["bg"])
+            self._q_frames.append(q_frame)
+            q_host = q_frame
+
+            q_id = str(q.get("id") or f"q_{q_idx}")
+            header = str(q.get("header") or "").strip()
+            q_text = str(q.get("question") or header or "请提供你的回答").strip()
+            opts = [o for o in (q.get("options") or []) if isinstance(o, dict) and o.get("label")]
+            multi = bool(q.get("multi_select") or q.get("multiSelect"))
+            allow_other = bool(q.get("allow_other", True)) if opts else True
+            is_secret = bool(q.get("is_secret") or q.get("isSecret"))
+
+            if header and header != q_text and not (n_q > 1 and len(header) <= 10):
+                tk.Label(
+                    q_host,
+                    text=header,
+                    bg="#EEF4FF",
+                    fg="#1D4ED8",
+                    font=("Microsoft YaHei UI", 8, "bold"),
+                    padx=px(6),
+                    pady=px(1),
+                    anchor="w",
+                ).pack(anchor="w", pady=(0, px(4)))
+
+            hint_suffix = "（可多选）" if (opts and multi) else ""
+            tk.Label(
+                q_host,
+                text=f"{q_text}{hint_suffix}",
+                bg=PALETTE["bg"],
+                fg=PALETTE["fg"],
+                font=("Microsoft YaHei UI", 10, "bold"),
+                justify="left",
+                anchor="w",
+                wraplength=px(520),
+            ).pack(fill="x", pady=(0, px(8)))
+
+            state: dict = {
+                "id": q_id,
+                "question": q_text,
+                "multi": multi,
+                "options": opts,
+                "selected": set(),
+                "row_widgets": [],
+                "other_var": tk.StringVar(value=""),
+                "other_entry": None,
+                "free_text": None,
+            }
+
+            if opts:
+                # Preselect first option only for single-select so user can also click Enter quickly
+                if not multi:
+                    state["selected"].add(str(opts[0]["label"]))
+
+                def _make_refresh(st: dict):
+                    def _refresh() -> None:
+                        for lbl_val, row_f, col_f, ind_lbl, title_l, desc_l in st["row_widgets"]:
+                            active = lbl_val in st["selected"]
+                            bg = "#EAF8F0" if active else "#F7F8FA"
+                            bd = "#07C160" if active else "#E2E6ED"
+                            row_f.configure(bg=bg, highlightbackground=bd)
+                            col_f.configure(bg=bg)
+                            if st["multi"]:
+                                ind_lbl.configure(
+                                    text="☑" if active else "☐",
+                                    bg=bg,
+                                    fg="#07C160" if active else "#94A3B8",
+                                )
+                            else:
+                                ind_lbl.configure(
+                                    text="●" if active else "○",
+                                    bg=bg,
+                                    fg="#07C160" if active else "#94A3B8",
+                                )
+                            title_l.configure(bg=bg, fg="#065F46" if active else "#111827")
+                            if desc_l is not None:
+                                desc_l.configure(bg=bg)
+                        self._refresh_step_tabs()
+                    return _refresh
+
+                refresh_fn = _make_refresh(state)
+                state["refresh"] = refresh_fn
+
+                def _make_toggle(st: dict, val: str, ref_fn: Callable[[], None]):
+                    def _toggle(_event=None) -> None:
+                        if st["multi"]:
+                            if val in st["selected"]:
+                                st["selected"].discard(val)
+                            else:
+                                st["selected"].add(val)
+                        else:
+                            st["selected"].clear()
+                            st["selected"].add(val)
+                            if st["other_var"].get():
+                                st["other_var"].set("")
+                        ref_fn()
+                    return _toggle
+
+                for opt in opts:
+                    lbl_val = str(opt.get("label") or "").strip()
+                    desc_val = str(opt.get("description") or "").strip()
+                    row = tk.Frame(
+                        q_host,
+                        bg="#F7F8FA",
+                        highlightbackground="#E2E6ED",
+                        highlightthickness=1,
+                        padx=px(10),
+                        pady=px(7),
+                        cursor="hand2",
+                    )
+                    row.pack(fill="x", pady=(0, px(5)))
+
+                    ind = tk.Label(
+                        row,
+                        text="☐" if multi else "○",
+                        bg="#F7F8FA",
+                        fg="#94A3B8",
+                        font=("Microsoft YaHei UI", 10, "bold"),
+                        cursor="hand2",
+                    )
+                    ind.pack(side="left", anchor="n", padx=(0, px(8)))
+
+                    col = tk.Frame(row, bg="#F7F8FA")
+                    col.pack(side="left", fill="x", expand=True)
+                    title_l = tk.Label(
+                        col,
+                        text=lbl_val,
+                        bg="#F7F8FA",
+                        fg="#111827",
+                        font=("Microsoft YaHei UI", 9, "bold"),
+                        anchor="w",
+                        justify="left",
+                        wraplength=px(465),
+                        cursor="hand2",
+                    )
+                    title_l.pack(fill="x")
+                    desc_l = None
+                    if desc_val:
+                        desc_l = tk.Label(
+                            col,
+                            text=desc_val,
+                            bg="#F7F8FA",
+                            fg="#64748B",
+                            font=("Microsoft YaHei UI", 8),
+                            anchor="w",
+                            justify="left",
+                            wraplength=px(465),
+                            cursor="hand2",
+                        )
+                        desc_l.pack(fill="x", pady=(px(2), 0))
+
+                    cb = _make_toggle(state, lbl_val, refresh_fn)
+                    for w in (row, ind, col, title_l, *([desc_l] if desc_l else [])):
+                        w.bind("<Button-1>", cb)
+                    state["row_widgets"].append((lbl_val, row, col, ind, title_l, desc_l))
+
+                refresh_fn()
+
+                if allow_other:
+                    other_entry = PlaceholderEntry(
+                        q_host,
+                        textvariable=state["other_var"],
+                        placeholder="其他补充或自定义回答（可选，填写后将一并/优先提交）",
+                        show="*" if is_secret else "",
+                    )
+                    other_entry.pack(fill="x", pady=(px(2), px(4)))
+                    state["other_entry"] = other_entry
+                    def _on_other_type(*_a, st=state, ref=refresh_fn, is_multi=multi):
+                        if not is_multi and st["other_var"].get().strip():
+                            st["selected"].clear()
+                            ref()
+                        else:
+                            self._refresh_step_tabs()
+                    state["other_var"].trace_add("write", _on_other_type)
+            else:
+                if is_secret:
+                    ent = PlaceholderEntry(
+                        q_host,
+                        textvariable=state["other_var"],
+                        placeholder="请输入内容…",
+                        show="*",
+                    )
+                    ent.pack(fill="x", pady=(0, px(4)))
+                    state["other_entry"] = ent
+                    state["other_var"].trace_add("write", lambda *_a: self._refresh_step_tabs())
+                    if q_idx == 0:
+                        self.initial_focus = ent
+                else:
+                    wrap_t = tk.Frame(
+                        q_host,
+                        bg="#FFFFFF",
+                        highlightbackground="#CFD5DF",
+                        highlightthickness=1,
+                    )
+                    wrap_t.pack(fill="x", pady=(0, px(4)))
+                    ft = tk.Text(
+                        wrap_t,
+                        height=3,
+                        bg="#FFFFFF",
+                        fg=PALETTE["fg"],
+                        font=("Microsoft YaHei UI", 10),
+                        wrap="word",
+                        borderwidth=0,
+                        highlightthickness=0,
+                        padx=px(8),
+                        pady=px(6),
+                        selectbackground="#D9ECFF",
+                        selectforeground="#14181F",
+                    )
+                    ft.pack(fill="both", expand=True)
+                    ft.bind("<KeyRelease>", lambda _e: self._refresh_step_tabs())
+                    state["free_text"] = ft
+                    if q_idx == 0:
+                        self.initial_focus = ft
+
+            self._q_states.append(state)
+
+        self._prev_btn = ttk.Button(
+            self.actions,
+            text="上一题",
+            command=lambda: self._go_step(self._cur_step - 1),
+            takefocus=False,
+        )
+        self.secondary.configure(text="取消", command=self.close)
+        if len(self._q_frames) > 1:
+            self.secondary.pack(side="left")
+        else:
+            self.secondary.pack(side="right", padx=(0, px(8)))
+        self._go_step(0)
+
+        self.bind("<Control-Return>", lambda _e: self._primary_action())
+        self.bind("<Escape>", lambda _e: self.close())
+
+    def _is_step_answered(self, idx: int) -> bool:
+        if idx < 0 or idx >= len(self._q_states):
+            return False
+        st = self._q_states[idx]
+        if st["options"]:
+            return bool(st["selected"]) or bool(st["other_var"].get().strip())
+        if st["free_text"] is not None:
+            return bool(st["free_text"].get("1.0", "end-1c").strip())
+        return bool(st["other_var"].get().strip())
+
+    def _refresh_step_tabs(self) -> None:
+        total = len(self._q_frames)
+        if total <= 1 or not self._step_tabs:
+            return
+        self._step_counter_var.set(f"第 {self._cur_step + 1} / {total} 题")
+        for idx, (tab_f, num_l, txt_l) in enumerate(self._step_tabs):
+            active = idx == self._cur_step
+            answered = self._is_step_answered(idx)
+            if active:
+                bg, bd, n_bg, n_fg, t_fg = "#EAF8F0", "#07C160", "#07C160", "#FFFFFF", "#065F46"
+                num_txt = str(idx + 1)
+            elif answered:
+                bg, bd, n_bg, n_fg, t_fg = "#F4FCF7", "#BBF7D0", "#DCFCE7", "#067A3D", "#067A3D"
+                num_txt = "✓"
+            else:
+                bg, bd, n_bg, n_fg, t_fg = "#F7F8FA", "#E2E6ED", "#E2E6ED", "#475569", "#64748B"
+                num_txt = str(idx + 1)
+            tab_f.configure(bg=bg, highlightbackground=bd)
+            num_l.configure(text=num_txt, bg=n_bg, fg=n_fg)
+            txt_l.configure(bg=bg, fg=t_fg)
+
+    def _primary_action(self) -> None:
+        if self._cur_step < len(self._q_frames) - 1:
+            self._go_step(self._cur_step + 1)
+        else:
+            self._submit()
+
+    def _go_step(self, idx: int) -> None:
+        total = len(self._q_frames)
+        if total == 0:
+            self.primary.configure(text="提交回答", command=self._submit)
+            return
+        idx = max(0, min(total - 1, idx))
+        self._cur_step = idx
+        for i, frm in enumerate(self._q_frames):
+            if i == idx:
+                frm.pack(fill="x", expand=True)
+            else:
+                frm.pack_forget()
+        self._prev_btn.pack_forget()
+        if total > 1:
+            if idx > 0:
+                self._prev_btn.pack(side="right", padx=(0, self._px(8)))
+            if idx < total - 1:
+                self.primary.configure(text=f"下一题（{idx + 1}/{total}）", command=self._primary_action)
+            else:
+                self.primary.configure(text="提交回答", command=self._primary_action)
+            self._refresh_step_tabs()
+        else:
+            self.primary.configure(text="提交回答", command=self._submit)
+        if hasattr(self, "area"):
+            try:
+                self.area.canvas.yview_moveto(0.0)
+            except Exception:
+                pass
+            if hasattr(self.area, "schedule"):
+                self.area.schedule()
+
+    def finish_show(self):
+        # Never auto-cancel a live question modal when the desktop window is locked or non-viewable (phone may still respond).
+        if not self._closed and (not self.winfo_viewable() or self.winfo_width() < 20 or self.winfo_height() < 20):
+            self._ready_job = self.after(300, self.finish_show)
+            return
+        return super().finish_show()
+
+    def _submit(self) -> None:
+        if self._resolved:
+            return
+        answers_by_id: dict[str, list[str]] = {}
+        answers_by_q: dict[str, str] = {}
+        for st in self._q_states:
+            vals: list[str] = []
+            if st["options"]:
+                # Preserve option order
+                for opt in st["options"]:
+                    lbl = str(opt.get("label") or "").strip()
+                    if lbl in st["selected"]:
+                        vals.append(lbl)
+                other_txt = st["other_var"].get().strip()
+                if other_txt:
+                    vals.append(other_txt)
+            elif st["free_text"] is not None:
+                txt = st["free_text"].get("1.0", "end-1c").strip()
+                if txt:
+                    vals.append(txt)
+            else:
+                txt = st["other_var"].get().strip()
+                if txt:
+                    vals.append(txt)
+            answers_by_id[st["id"]] = vals
+            answers_by_q[st["question"]] = ", ".join(vals)
+
+        if all(not v for v in answers_by_id.values()):
+            notify(self, "请至少选择或填写一项回答。", kind="warning")
+            return
+
+        self._resolved = True
+        cb = self._on_resolve
+        super().close()
+        if cb is not None:
+            cb({
+                "cancelled": False,
+                "answers": answers_by_id,
+                "by_question": answers_by_q,
+            })
+
+    def close(self) -> None:
+        was_resolved = self._resolved
+        self._resolved = True
+        super().close()
+        if not was_resolved and self._on_resolve is not None:
+            self._on_resolve({"cancelled": True, "answers": {}, "by_question": {}})

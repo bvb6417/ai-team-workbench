@@ -158,10 +158,15 @@ public final class ApiClient {
     private final DeviceIdentity identity;
     private final SharedPreferences prefs;
 
+    private final Object probeLock = new Object();
+    private CountDownLatch inFlightProbe = null;
     private volatile String activeBaseUrl = "";
     private volatile String activeMode = ""; // "lan" | "wan"
     private volatile long lastProbeMs = 0L;
     private volatile long freshSocketUntilMs = 0L;
+    private volatile boolean sseConnected = false;
+    private volatile int consecutiveProbeFailures = 0;
+    private volatile boolean networkChangePending = false;
     private final AtomicBoolean sseRunning = new AtomicBoolean(false);
     private final AtomicBoolean wakeRequested = new AtomicBoolean(false);
     private volatile HttpURLConnection sseConn = null;
@@ -208,6 +213,9 @@ public final class ApiClient {
         activeBaseUrl = "";
         activeMode = "";
         lastProbeMs = 0L;
+        consecutiveProbeFailures = 0;
+        networkChangePending = false;
+        sseConnected = false;
         prefs.edit().clear().apply();
     }
 
@@ -216,7 +224,7 @@ public final class ApiClient {
     }
 
     public void prepareFreshSockets() {
-        freshSocketUntilMs = System.currentTimeMillis() + 5000L;
+        freshSocketUntilMs = System.currentTimeMillis() + 2000L;
     }
 
     private static String trimSlash(String s) {
@@ -234,18 +242,28 @@ public final class ApiClient {
         return sb.toString();
     }
 
+    private static HttpURLConnection openConnection(URL url) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) ("http".equals(url.getProtocol())
+                ? url.openConnection(java.net.Proxy.NO_PROXY) : url.openConnection());
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestProperty("X-Pinggy-No-Screen", "1");
+        return conn;
+    }
+
     private boolean pingBase(String baseUrl, int timeoutMs) {
         if (baseUrl == null || baseUrl.isEmpty()) return false;
         HttpURLConnection conn = null;
         try {
             URL url = new URL(baseUrl + "/api/ping");
-            conn = (HttpURLConnection) url.openConnection();
+            conn = openConnection(url);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
             conn.setRequestProperty("X-Pinggy-No-Screen", "1");
             int code = conn.getResponseCode();
-            return code == 200;
+            if (code != 200) return false;
+            JSONObject info = new JSONObject(readSmallStream(conn.getInputStream()));
+            return info.optBoolean("ok") && info.optInt("v") == 1 && info.has("pc");
         } catch (Exception e) {
             return false;
         } finally {
@@ -253,20 +271,36 @@ public final class ApiClient {
         }
     }
 
+    private boolean pingWanWithQuickRetry(String wan, int totalBudgetMs) {
+        long start = System.currentTimeMillis();
+        int firstTimeout = Math.min(totalBudgetMs, 7000);
+        if (pingBase(wan, firstTimeout)) {
+            return true;
+        }
+        long elapsed = System.currentTimeMillis() - start;
+        long rem = totalBudgetMs - elapsed;
+        // Fast failure (e.g. transient TLS reset or stale NAT) -> immediate 2nd attempt within budget
+        if (rem >= 2500L) {
+            try { Thread.sleep(200); } catch (InterruptedException ignored) { return false; }
+            return pingBase(wan, (int) Math.min(rem - 200L, 6500L));
+        }
+        return false;
+    }
+
     /**
      * Lock-free parallel LAN/WAN race: gives LAN a tiny 120ms head-start so Wi-Fi always wins
-     * in ~15ms, while 4G/5G or slow SSH tunnels get a generous 8.5s WAN window without false timeouts.
+     * in ~15ms, while 4G/5G or slow tunnels get a generous 10.5s WAN window without false timeouts.
      * Returns [url, mode, reachable("1"|"0")].
      */
     private String[] raceFastestEndpoint(String lan, String wan) {
         if (lan.isEmpty() && wan.isEmpty()) return new String[]{"", "", "0"};
         if (wan.isEmpty()) {
             boolean ok = pingBase(lan, 2000);
-            return new String[]{lan, "lan", ok ? "1" : "0"};
+            return new String[]{ok ? lan : "", ok ? "lan" : "", ok ? "1" : "0"};
         }
         if (lan.isEmpty()) {
-            boolean ok = pingBase(wan, 8500);
-            return new String[]{wan, "wan", ok ? "1" : "0"};
+            boolean ok = pingWanWithQuickRetry(wan, 10500);
+            return new String[]{ok ? wan : "", ok ? "wan" : "", ok ? "1" : "0"};
         }
 
         AtomicReference<String[]> winner = new AtomicReference<>(null);
@@ -275,7 +309,7 @@ public final class ApiClient {
 
         Thread tLan = new Thread(() -> {
             try {
-                if (pingBase(lan, 1500)) {
+                if (pingBase(lan, 1800)) {
                     if (winner.compareAndSet(null, new String[]{lan, "lan", "1"})) {
                         latch.countDown();
                     }
@@ -289,7 +323,7 @@ public final class ApiClient {
             try {
                 try { Thread.sleep(120); } catch (InterruptedException ignored) {}
                 if (winner.get() != null) return;
-                if (pingBase(wan, 8500)) {
+                if (pingWanWithQuickRetry(wan, 10500)) {
                     if (winner.compareAndSet(null, new String[]{wan, "wan", "1"})) {
                         latch.countDown();
                     }
@@ -305,8 +339,8 @@ public final class ApiClient {
         tWan.start();
 
         try {
-            // Wait until either succeeds or both finish (max 8.8s)
-            long end = System.currentTimeMillis() + 8800L;
+            // Wait until either succeeds or both finish (max 10.8s)
+            long end = System.currentTimeMillis() + 10800L;
             while (winner.get() == null && bothDone.getCount() > 0 && System.currentTimeMillis() < end) {
                 latch.await(150, TimeUnit.MILLISECONDS);
             }
@@ -314,8 +348,7 @@ public final class ApiClient {
         }
         String[] res = winner.get();
         if (res != null) return res;
-        // Prefer WAN fallback over unreachable campus/isolated LAN when WAN is configured
-        return new String[]{!wan.isEmpty() ? wan : lan, !wan.isEmpty() ? "wan" : "lan", "0"};
+        return new String[]{"", "", "0"};
     }
 
     public String resolveBaseUrl(boolean forceProbe) {
@@ -327,16 +360,63 @@ public final class ApiClient {
         String wan = trimSlash(prefs.getString("wan", ""));
         if (lan.isEmpty() && wan.isEmpty()) return "";
 
-        // Coalesce rapid back-to-back probes within 1.5s
-        long now = System.currentTimeMillis();
-        if (!cur.isEmpty() && (now - lastProbeMs) < 1500L) {
-            return cur;
+        CountDownLatch waitLatch = null;
+        CountDownLatch myLatch = null;
+        synchronized (probeLock) {
+            cur = activeBaseUrl;
+            if (!forceProbe && !cur.isEmpty()) {
+                return cur;
+            }
+            if (inFlightProbe != null) {
+                waitLatch = inFlightProbe;
+            } else {
+                long now = System.currentTimeMillis();
+                long minGap = cur.isEmpty() ? 800L : 1500L;
+                if (!forceProbe && (now - lastProbeMs) < minGap) {
+                    return cur;
+                }
+                myLatch = new CountDownLatch(1);
+                inFlightProbe = myLatch;
+            }
         }
-        lastProbeMs = now;
-        String[] best = raceFastestEndpoint(lan, wan);
-        activeBaseUrl = best[0];
-        activeMode = best[1];
-        return activeBaseUrl;
+
+        if (waitLatch != null) {
+            try {
+                waitLatch.await(11200L, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+            return activeBaseUrl;
+        }
+
+        try {
+            String[] best = raceFastestEndpoint(lan, wan);
+            boolean reachable = best.length >= 3 && "1".equals(best[2]) && !best[0].isEmpty();
+            synchronized (probeLock) {
+                lastProbeMs = System.currentTimeMillis();
+                if (reachable) {
+                    activeBaseUrl = best[0];
+                    activeMode = best[1];
+                    consecutiveProbeFailures = 0;
+                    networkChangePending = false;
+                } else {
+                    consecutiveProbeFailures++;
+                    // Preserve last known base URL across a single transient WAN hiccup unless network switched
+                    if (consecutiveProbeFailures >= 2 || networkChangePending) {
+                        activeBaseUrl = "";
+                        activeMode = "";
+                    }
+                }
+                return activeBaseUrl;
+            }
+        } finally {
+            synchronized (probeLock) {
+                if (inFlightProbe == myLatch) {
+                    inFlightProbe = null;
+                }
+            }
+            myLatch.countDown();
+        }
     }
 
     public void pairWithPayload(String rawPayload, PairListener listener) {
@@ -441,22 +521,36 @@ public final class ApiClient {
                                     Map<String, String> extraHeaders, int timeoutMs, boolean allowPostRetry) {
         String base = resolveBaseUrl(false);
         if (base.isEmpty()) {
-            return new HttpResult(0, null, "", "尚未配对电脑");
+            return new HttpResult(0, null, "", isPaired() ? "电脑地址不可达，请检查网络或重扫电脑端当前二维码" : "尚未配对电脑");
         }
+        boolean isWan = base.startsWith("https://");
         int effTimeout = ("GET".equalsIgnoreCase(method) && !routeWithQuery.startsWith("api/files"))
-                ? Math.min(timeoutMs, 10000) : timeoutMs;
+                ? Math.min(timeoutMs, isWan ? 18000 : 10000) : timeoutMs;
         HttpResult first = doSigned(base, method, routeWithQuery, body, extraHeaders, effTimeout, false);
         boolean transientFail = first.code == 0 || (first.code >= 502 && first.code <= 504);
         if (transientFail) {
+            boolean canRetrySameBase = "GET".equalsIgnoreCase(method) || allowPostRetry;
+            // If SSE is currently healthy, retry once on a fresh socket without wiping activeBaseUrl via probe
+            if (sseConnected && canRetrySameBase) {
+                if (first.code >= 502) {
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
+                }
+                HttpResult second = doSigned(base, method, routeWithQuery, body, extraHeaders, effTimeout, true);
+                if (second.code > 0 && second.code < 502) {
+                    return second;
+                }
+                first = second;
+            }
             // Re-probe in parallel (e.g. Wi-Fi <-> 5G switch, stale keep-alive socket, or tunnel hiccup)
             lastProbeMs = 0L;
             String retryBase = resolveBaseUrl(true);
-            boolean canRetrySameBase = "GET".equalsIgnoreCase(method) || allowPostRetry;
             if (!retryBase.isEmpty() && (!retryBase.equals(base) || canRetrySameBase)) {
                 if (first.code >= 502) {
                     try { Thread.sleep(300); } catch (InterruptedException ignored) {}
                 }
-                return doSigned(retryBase, method, routeWithQuery, body, extraHeaders, effTimeout, true);
+                int retryTimeout = ("GET".equalsIgnoreCase(method) && !routeWithQuery.startsWith("api/files"))
+                        ? Math.min(timeoutMs, retryBase.startsWith("https://") ? 18000 : 10000) : timeoutMs;
+                return doSigned(retryBase, method, routeWithQuery, body, extraHeaders, retryTimeout, true);
             }
         } else if (first.code == 401 && !isTrulyRevoked(first.code, first.bodyText())) {
             // Transient auth hiccup (e.g. OkHttp retry nonce replay / clock jitter) -> re-sign fresh once!
@@ -521,7 +615,7 @@ public final class ApiClient {
             }
             String cleanRoute = routeWithQuery.startsWith("/") ? routeWithQuery.substring(1) : routeWithQuery;
             URL url = new URL(baseUrl + "/" + cleanRoute);
-            conn = (HttpURLConnection) url.openConnection();
+            conn = openConnection(url);
             if (handle != null) {
                 handle.activeConn.set(conn);
                 if (handle.cancelled.get()) {
@@ -530,7 +624,7 @@ public final class ApiClient {
                 }
             }
             conn.setRequestMethod(method);
-            int maxConn = baseUrl.startsWith("https://") ? 12000 : 4000;
+            int maxConn = baseUrl.startsWith("https://") ? 15000 : 4000;
             conn.setConnectTimeout(Math.min(timeoutMs, maxConn));
             conn.setReadTimeout(timeoutMs);
             conn.setDoInput(true);
@@ -615,7 +709,7 @@ public final class ApiClient {
 
         String base = resolveBaseUrl(activeBaseUrl.isEmpty());
         if (base.isEmpty()) {
-            return new HttpResult(0, null, "", "尚未配对电脑");
+            return new HttpResult(0, null, "", isPaired() ? "电脑地址不可达，请检查网络或重扫电脑端当前二维码" : "尚未配对电脑");
         }
 
         // 1. Init chunked upload session on PC
@@ -990,7 +1084,7 @@ public final class ApiClient {
         }
 
         String base = resolveBaseUrl(false);
-        if (base.isEmpty()) throw new Exception("尚未配对电脑");
+        if (base.isEmpty()) throw new Exception(isPaired() ? "电脑地址不可达，请检查网络或重扫电脑端当前二维码" : "尚未配对电脑");
 
         Exception lastErr = null;
         for (int attempt = 0; attempt < 2; attempt++) {
@@ -1005,7 +1099,7 @@ public final class ApiClient {
                 String sig = identity.signBase64(canonical.getBytes(StandardCharsets.UTF_8));
 
                 URL url = new URL(base + "/" + q);
-                conn = (HttpURLConnection) url.openConnection();
+                conn = openConnection(url);
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(5000);
                 conn.setReadTimeout(60000);
@@ -1229,11 +1323,11 @@ public final class ApiClient {
 
     /**
      * Called on Activity.onResume(): immediately restarts SSE on a fresh socket
-     * and forces fresh HTTP connections for 3s so returning from background takes <300ms.
+     * and forces fresh HTTP connections briefly so returning from background takes <300ms.
      */
     public void wakeUpNow() {
         if (!prefs.getBoolean("paired", false)) return;
-        freshSocketUntilMs = System.currentTimeMillis() + 3000L;
+        freshSocketUntilMs = System.currentTimeMillis() + 1800L;
         SseListener listener = activeSseListener;
         if (listener == null) return;
         if (!sseRunning.get() || sseThread == null || !sseThread.isAlive()) {
@@ -1256,8 +1350,35 @@ public final class ApiClient {
         }
     }
 
+    /**
+     * Called from ConnectivityManager.NetworkCallback when Wi-Fi <-> cellular handoff happens:
+     * breaks any half-open SSE socket immediately instead of waiting 35s for read timeout.
+     */
+    public void onNetworkChanged() {
+        if (!prefs.getBoolean("paired", false)) return;
+        networkChangePending = true;
+        lastProbeMs = 0L;
+        freshSocketUntilMs = System.currentTimeMillis() + 2500L;
+        if (!sseRunning.get()) return;
+        wakeRequested.set(true);
+        HttpURLConnection c = sseConn;
+        sseConn = null;
+        if (c != null) {
+            Thread dt = new Thread(() -> {
+                try { c.disconnect(); } catch (Exception ignored) {}
+            }, "sse-net-reset");
+            dt.setDaemon(true);
+            dt.start();
+        }
+        Thread t = sseThread;
+        if (t != null && t.isAlive()) {
+            t.interrupt();
+        }
+    }
+
     public void stopSse() {
         sseRunning.set(false);
+        sseConnected = false;
         wakeRequested.set(false);
         HttpURLConnection c = sseConn;
         sseConn = null;
@@ -1276,16 +1397,29 @@ public final class ApiClient {
     }
 
     private void sseLoop(SseListener listener) {
-        int backoffMs = 350;
+        int backoffMs = 300;
         boolean needProbe = activeBaseUrl.isEmpty();
+        boolean hadConnectedOnce = false;
+        int silentFailures = 0;
         while (sseRunning.get()) {
             HttpURLConnection conn = null;
             try {
+                if (networkChangePending) {
+                    needProbe = true;
+                }
                 String base = resolveBaseUrl(needProbe);
                 needProbe = false;
                 if (base.isEmpty()) {
-                    listener.onConnectionState("offline", "");
-                    Thread.sleep(1500);
+                    sseConnected = false;
+                    silentFailures++;
+                    listener.onConnectionState(consecutiveProbeFailures >= 2 ? "offline" : "reconnecting", "");
+                    try {
+                        Thread.sleep(1500);
+                    } catch (InterruptedException ie) {
+                        wakeRequested.set(false);
+                        backoffMs = 300;
+                        needProbe = true;
+                    }
                     continue;
                 }
                 String ts = String.valueOf(System.currentTimeMillis() / 1000L);
@@ -1295,11 +1429,11 @@ public final class ApiClient {
                 String sig = identity.signBase64(canonical.getBytes(StandardCharsets.UTF_8));
 
                 URL url = new URL(base + "/api/stream");
-                conn = (HttpURLConnection) url.openConnection();
+                conn = openConnection(url);
                 sseConn = conn;
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(base.startsWith("http://") ? 3500 : 12000);
-                conn.setReadTimeout(25000);
+                conn.setConnectTimeout(base.startsWith("http://") ? 4000 : 15000);
+                conn.setReadTimeout(35000);
                 conn.setRequestProperty("Accept", "text/event-stream");
                 conn.setRequestProperty("Accept-Encoding", "identity");
                 conn.setRequestProperty("Connection", "close");
@@ -1313,6 +1447,7 @@ public final class ApiClient {
                 if (code == 401) {
                     String errBody = readSmallStream(conn.getErrorStream());
                     if (isTrulyRevoked(401, errBody)) {
+                        sseConnected = false;
                         listener.onConnectionState("revoked", base);
                         listener.onEvent("device_revoked", "{\"error\":\"设备信任已失效\"}");
                         sseRunning.set(false);
@@ -1320,20 +1455,32 @@ public final class ApiClient {
                     }
                     // Transient 401 (nonce replay / clock jitter / proxy) -> reconnect cleanly with fresh signature!
                     needProbe = false;
-                    listener.onConnectionState("reconnecting", base);
+                    if (!hadConnectedOnce || silentFailures >= 1) {
+                        listener.onConnectionState("reconnecting", base);
+                    }
+                    silentFailures++;
                     Thread.sleep(backoffMs);
                     backoffMs = Math.min(3000, backoffMs + 400);
                     continue;
                 }
                 if (code != 200) {
-                    needProbe = true;
-                    listener.onConnectionState("reconnecting", base);
+                    sseConnected = false;
+                    silentFailures++;
+                    needProbe = (silentFailures >= 2);
+                    if (!hadConnectedOnce || silentFailures >= 2) {
+                        listener.onConnectionState("reconnecting", base);
+                    }
                     Thread.sleep(backoffMs);
                     backoffMs = Math.min(3000, backoffMs + 400);
                     continue;
                 }
 
-                backoffMs = 350;
+                sseConnected = true;
+                hadConnectedOnce = true;
+                silentFailures = 0;
+                consecutiveProbeFailures = 0;
+                networkChangePending = false;
+                backoffMs = 300;
                 listener.onConnectionState(activeMode.isEmpty() ? "connected" : activeMode, base);
 
                 BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
@@ -1361,8 +1508,9 @@ public final class ApiClient {
                     }
                 }
             } catch (Exception ignored) {
-                needProbe = true;
+                silentFailures++;
             } finally {
+                sseConnected = false;
                 if (conn != null) {
                     try {
                         conn.disconnect();
@@ -1373,21 +1521,35 @@ public final class ApiClient {
             }
             if (sseRunning.get()) {
                 if (wakeRequested.getAndSet(false)) {
-                    backoffMs = 350;
-                    needProbe = false;
+                    backoffMs = 300;
+                    needProbe = networkChangePending;
                     continue;
                 }
-                listener.onConnectionState("reconnecting", "");
+                // Silent 1st fast reconnect on same activeBaseUrl (avoids flashing "重连中" on proxy keepalive recycle!)
+                if (hadConnectedOnce && silentFailures <= 1 && !activeBaseUrl.isEmpty() && !networkChangePending) {
+                    silentFailures = Math.max(1, silentFailures);
+                    needProbe = false;
+                    try {
+                        Thread.sleep(200);
+                    } catch (InterruptedException ie) {
+                        wakeRequested.set(false);
+                        backoffMs = 300;
+                        needProbe = networkChangePending;
+                    }
+                    continue;
+                }
+                needProbe = true;
+                listener.onConnectionState(silentFailures >= 4 ? "offline" : "reconnecting", "");
                 try {
                     Thread.sleep(backoffMs);
                 } catch (InterruptedException ie) {
-                    // Interrupted by wakeUpNow() on foreground resume -> reconnect IMMEDIATELY!
+                    // Interrupted by wakeUpNow() or network change -> reconnect IMMEDIATELY!
                     wakeRequested.set(false);
-                    backoffMs = 350;
-                    needProbe = false;
+                    backoffMs = 300;
+                    needProbe = networkChangePending;
                     continue;
                 }
-                backoffMs = Math.min(3000, backoffMs + 400);
+                backoffMs = Math.min(3000, backoffMs + 450);
             }
         }
     }

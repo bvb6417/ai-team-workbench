@@ -268,7 +268,7 @@ header.topbar{
 .row.agent .bubble{border-top-left-radius:4px}
 .bubble.err{background:#FFF5F5;border-color:#F3B6B6;color:#B91C1C}
 
-/* Tool step pill (expandable on tap) */
+/* Tool step pill (legacy fallback when message has no chronological timeline) */
 .tool-pill{
   font-size:11.5px;color:#4B5563;background:#F3F5F9;border:1px solid #E5E9F0;border-radius:8px;
   padding:5px 9px;margin-bottom:8px;display:inline-flex;align-items:center;gap:5px;max-width:100%;
@@ -280,6 +280,75 @@ header.topbar{
   font-size:11.5px;color:#475569;line-height:1.5;max-height:160px;overflow-y:auto;
 }
 .tool-detail div{padding:1px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Chronological inline timeline: unified collapsible process fold + final answer */
+.tl-flow{display:flex;flex-direction:column;gap:2px}
+.tl-proc{display:flex;flex-direction:column;margin-bottom:4px}
+.tl-proc:last-child{margin-bottom:0}
+.tl-proc-hdr{
+  display:flex;align-items:baseline;gap:5px;font-size:12.5px;font-weight:600;color:#64748B;line-height:1.45;
+  padding:2px 4px;margin:0 -4px;border-radius:6px;cursor:pointer;
+  user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;
+}
+.tl-proc-hdr.live{color:#0F766E}
+.tl-proc-hdr:active{background:#F1F5F9}
+.tl-proc-arrow{font-size:11px;flex-shrink:0;width:10px;text-align:center}
+.tl-proc-txt{flex:1;min-width:0;word-break:break-word}
+.tl-proc-body{
+  display:flex;flex-direction:column;gap:2px;
+  border-left:2px solid #DCE3EC;padding:2px 0 2px 10px;margin:3px 0 4px 4px;
+}
+.tl-proc-clip{
+  font-size:11.5px;color:#94A3B8;line-height:1.4;padding:2px 4px;margin:0 -4px;border-radius:5px;
+  cursor:pointer;user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;
+}
+.tl-proc-clip:active{background:#F1F5F9;color:#64748B}
+.tl-proc-note{
+  font-size:12.3px;line-height:1.48;color:#526071;padding:2px 0;
+  white-space:pre-wrap;word-break:break-word;
+  display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden;
+}
+.tl-think-hdr{
+  display:flex;align-items:center;gap:4px;font-size:12px;color:#64748B;line-height:1.45;
+  padding:3px 4px;margin:0 -4px;border-radius:6px;cursor:pointer;
+  user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;
+}
+.tl-think-hdr.live{color:#0F766E;font-weight:600}
+.tl-think-hdr:active{background:#F1F5F9}
+.tl-think-body{
+  border-left:2px solid #CBD5E1;background:#F8FAFC;color:#526071;font-size:12.5px;line-height:1.52;
+  padding:5px 9px;margin:1px 0 5px 4px;white-space:pre-wrap;word-break:break-word;
+  max-height:260px;overflow-y:auto;user-select:text;-webkit-user-select:text;
+}
+.tl-tool{
+  display:flex;align-items:flex-start;gap:6px;font-size:12px;line-height:1.45;
+  padding:3px 4px;margin:0 -4px;border-radius:6px;
+  user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;
+}
+.tl-tool.has-det{cursor:pointer}
+.tl-tool.has-det:active{background:#F1F5F9}
+.tl-glyph{font-weight:800;flex-shrink:0;width:12px;text-align:center}
+.tl-glyph.running{color:#0EA5E9}
+.tl-glyph.done{color:#10B981}
+.tl-glyph.error{color:#DC2626}
+.tl-glyph.denied{color:#D97706}
+.tl-verb{font-weight:700;color:#64748B;flex-shrink:0}
+.tl-target{
+  font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.6px;color:#334155;
+  flex:1;min-width:0;word-break:break-all;
+}
+.tl-chev{color:#94A3B8;font-size:11px;flex-shrink:0;padding-left:2px}
+.tl-tool-det{
+  border-left:2px solid #CBD5E1;background:#F8FAFC;color:#334155;
+  font:11.5px/1.46 ui-monospace,SFMono-Regular,Consolas,monospace;
+  padding:5px 9px;margin:1px 0 5px 8px;white-space:pre-wrap;word-break:break-all;
+  max-height:220px;overflow-y:auto;user-select:text;-webkit-user-select:text;
+}
+.tl-tool-out-lbl{color:#64748B;font-family:inherit;font-weight:700;margin-top:5px}
+.tl-text{margin:5px 0}
+.tl-text:first-child{margin-top:0}
+.tl-text:last-child{margin-bottom:0}
+.tl-err{color:#B91C1C;white-space:pre-wrap}
 
 /* Markdown & LaTeX Math inside bubbles */
 .md{user-select:text;-webkit-user-select:text}
@@ -388,7 +457,7 @@ header.topbar{
 }
 .m-chip.on .m-eff{background:rgba(7,193,96,.16);color:#067A3D}
 
-/* Employee Model & Thinking Effort Quick Bottom Sheet */
+/* Chat controls for model, thinking effort and Codex speed */
 #emp-cfg-mask{position:fixed;inset:0;background:rgba(0,0,0,.46);z-index:86;display:none;align-items:flex-end;justify-content:center}
 #emp-cfg-mask.show{display:flex}
 #emp-cfg-box{
@@ -398,6 +467,17 @@ header.topbar{
   max-height:84vh;overflow-y:auto;
 }
 .ec-hdr{display:flex;align-items:center;gap:10px;padding-bottom:12px;border-bottom:1px solid #EEF1F5}
+#quota-dialog{width:min(90vw,420px);max-height:80vh;overflow:auto;box-sizing:border-box;border:0;border-radius:14px;padding:18px;color:#1F2937;background:white}
+#quota-dialog::backdrop{background:rgba(0,0,0,.46)}
+#quota-result{margin:14px 0;color:#64748B;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+#quota-windows h3{font-size:15px;margin:14px 0 6px}
+.quota-window{margin:8px 0 12px}
+.quota-caption{display:flex;align-items:baseline;gap:8px;font-size:14px}
+.quota-caption small{font-size:11px;color:#64748B}
+.quota-caption strong{margin-left:auto}
+.quota-window progress{display:block;width:100%;height:7px;margin-top:5px;border:0;border-radius:4px;overflow:hidden;appearance:none;-webkit-appearance:none}
+.quota-window progress::-webkit-progress-bar{background:#E5E9EE}
+.quota-window progress::-webkit-progress-value{background:var(--quota-color,#07C160)}
 .ec-av{width:38px;height:38px;border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:13px;flex-shrink:0;border:1px solid rgba(0,0,0,.06);background:#fff}
 .ec-av img{width:100%;height:100%;object-fit:cover;display:block}
 .ec-hmid{flex:1;min-width:0}
@@ -409,6 +489,7 @@ header.topbar{
 .ec-sec-hint{font-size:11px;color:#9CA3AF}
 .ec-eff-pill{font-size:12px;font-weight:700;color:#067A3D;background:#EAF8F0;padding:2px 9px;border-radius:999px}
 .ec-models{display:flex;flex-wrap:wrap;gap:7px;max-height:190px;overflow-y:auto;padding-bottom:2px}
+#emp-cfg-box.codex .ec-models{max-height:clamp(84px,calc(84vh - 430px - env(safe-area-inset-bottom)),190px)}
 .ec-m-chip{
   border:1px solid #E2E8F0;background:#F8FAFC;color:#1F2937;border-radius:10px;
   padding:7px 11px;font:600 12.5px/1.25 inherit;cursor:pointer;text-align:left;
@@ -416,6 +497,10 @@ header.topbar{
 }
 .ec-m-chip:active{transform:scale(.97)}
 .ec-m-chip.on{border-color:var(--green);background:#EAF8F0;color:#067A3D;box-shadow:0 1px 4px rgba(7,193,96,.18)}
+#ec-speed-hint{color:#896122}
+#ec-speed-options{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+#ec-speed-options button{padding:10px 2px;text-align:center;font-size:13px;font-weight:600}
+#ec-speed-options button:disabled{color:#9CA3AF;cursor:default}
 .ec-slider-wrap{
   background:#F8FAFC;border:1px solid #E5E9F0;border-radius:14px;padding:14px 12px 10px;
 }
@@ -617,6 +702,159 @@ header.topbar{
 .sheet-btn:active{background:#F3F4F6}
 .sheet-btn.primary{color:#068A45}
 .sheet-btn.cancel{margin-top:8px;border-bottom:0;color:#4B5563}
+
+/* ========== Interactive Question & Tool Approval Modal + Sticky Banner ========== */
+#ix-banner{
+  background:#ECFDF5;border-bottom:1px solid #A7F3D0;padding:8px 12px;font-size:12.5px;color:#065F46;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-shrink:0;z-index:10;
+  cursor:pointer;user-select:none;-webkit-user-select:none;
+}
+#ix-banner.approval{background:#FFFBEB;border-bottom-color:#FDE68A;color:#92400E}
+#ix-banner:active{filter:brightness(.97)}
+.ixb-left{display:flex;align-items:center;gap:8px;min-width:0;flex:1;font-weight:600}
+.ixb-dot{width:8px;height:8px;border-radius:50%;background:#07C160;flex-shrink:0;animation:pulse 1.15s infinite ease-in-out}
+#ix-banner.approval .ixb-dot{background:#D97706}
+.ixb-txt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ixb-cnt{
+  font-size:10.5px;font-weight:800;padding:1px 6px;border-radius:999px;flex-shrink:0;
+  background:rgba(6,95,70,.12);color:#065F46;
+}
+#ix-banner.approval .ixb-cnt{background:rgba(146,64,14,.14);color:#92400E}
+.ixb-btn{
+  border:0;border-radius:8px;padding:5px 11px;font:700 12px/1.2 inherit;flex-shrink:0;
+  background:#07C160;color:#fff;cursor:pointer;
+}
+#ix-banner.approval .ixb-btn{background:#D97706}
+
+#ix-mask{
+  position:fixed;inset:0;background:rgba(15,23,42,.5);z-index:88;
+  display:none;align-items:flex-end;justify-content:center;
+}
+#ix-mask.show{display:flex}
+#ix-box{
+  width:100%;max-width:500px;max-height:88vh;background:#fff;border-radius:20px 20px 0 0;
+  display:flex;flex-direction:column;overflow:hidden;
+  box-shadow:0 -10px 32px rgba(15,23,42,.22);animation:sheetUp .17s ease-out;
+}
+.ix-hdr{
+  display:flex;align-items:center;gap:10px;padding:14px 16px 12px;
+  border-bottom:1px solid #EEF1F5;flex-shrink:0;background:#fff;
+}
+.ix-hmid{flex:1;min-width:0}
+.ix-htitle{
+  font-size:15.5px;font-weight:700;color:#111827;display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+}
+.ix-hsub{
+  font-size:12px;color:#6B7280;margin-top:2px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;
+}
+.ix-qcnt{
+  font-size:10.5px;font-weight:700;padding:1px 7px;border-radius:999px;
+  background:#EEF2FF;color:#4338CA;
+}
+.ix-conv-link{color:var(--blue);font-weight:600;cursor:pointer}
+.ix-min-btn{
+  border:1px solid #E2E8F0;background:#F8FAFC;color:#475569;border-radius:9px;
+  padding:6px 10px;font:600 12px/1.2 inherit;cursor:pointer;flex-shrink:0;
+  white-space:nowrap;
+}
+.ix-min-btn:active{background:#EEF2F6}
+.ix-stepper{
+  flex-shrink:0;background:#FAFBFD;border-bottom:1px solid #EEF1F5;
+  display:flex;flex-direction:column;
+}
+.ix-step-row{
+  display:flex;align-items:center;gap:6px;padding:8px 14px;
+  overflow-x:auto;scrollbar-width:none;
+}
+.ix-step-row::-webkit-scrollbar{display:none}
+.ix-step-tab{
+  display:inline-flex;align-items:center;gap:5px;padding:5px 10px;border-radius:9px;
+  border:1px solid #E2E8F0;background:#fff;color:#64748B;font:600 12px/1.2 inherit;
+  white-space:nowrap;flex-shrink:0;cursor:pointer;transition:all .12s ease;
+}
+.ix-step-tab:active{transform:scale(.97)}
+.ix-step-tab.answered{border-color:#BBF7D0;background:#F4FCF7;color:#067A3D}
+.ix-step-tab.active{border-color:var(--green);background:#EAF8F0;color:#065F46;font-weight:700}
+.ix-step-num{
+  width:17px;height:17px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;
+  font-size:10.5px;font-weight:800;background:#E2E8F0;color:#475569;flex-shrink:0;
+}
+.ix-step-tab.answered .ix-step-num{background:#DCFCE7;color:#067A3D}
+.ix-step-tab.active .ix-step-num{background:var(--green);color:#fff}
+.ix-step-prog-lbl{
+  margin-left:auto;font-size:11.5px;font-weight:700;color:#64748B;white-space:nowrap;flex-shrink:0;
+  padding-left:6px;
+}
+.ix-step-bar{height:2.5px;background:#EEF1F5;width:100%;overflow:hidden}
+.ix-step-bar-fill{height:100%;background:var(--green);transition:width .18s ease}
+@keyframes ixStepIn{from{opacity:.35;transform:translateY(5px)}to{opacity:1;transform:translateY(0)}}
+.ix-step-pane{animation:ixStepIn .14s ease-out}
+.ix-body{
+  flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 16px 16px;
+}
+.ix-q-block + .ix-q-block{margin-top:16px;padding-top:15px;border-top:1px solid #EEF1F5}
+.ix-q-tag{
+  display:inline-block;font-size:11px;font-weight:700;color:#1D4ED8;background:#EEF4FF;
+  padding:2px 8px;border-radius:6px;margin-bottom:6px;
+}
+.ix-q-title{
+  font-size:15px;font-weight:700;color:#111827;line-height:1.45;margin:0 0 10px;
+  word-break:break-word;
+}
+.ix-q-multi{font-size:12px;font-weight:600;color:#059669;margin-left:4px}
+.ix-opt-list{display:flex;flex-direction:column;gap:8px}
+.ix-opt{
+  display:flex;align-items:flex-start;gap:10px;padding:11px 12px;border-radius:12px;
+  border:1.5px solid #E2E8F0;background:#F8FAFC;cursor:pointer;text-align:left;width:100%;
+  transition:border-color .12s ease,background .12s ease,transform .08s ease;
+  user-select:none;-webkit-user-select:none;
+}
+.ix-opt:active{transform:scale(.99)}
+.ix-opt.on{border-color:var(--green);background:#EAF8F0}
+.ix-opt-ind{
+  font-size:16px;line-height:1.25;font-weight:700;color:#94A3B8;flex-shrink:0;
+  width:18px;text-align:center;margin-top:1px;
+}
+.ix-opt.on .ix-opt-ind{color:var(--green)}
+.ix-opt-col{flex:1;min-width:0}
+.ix-opt-lbl{font-size:14px;font-weight:700;color:#111827;line-height:1.4;word-break:break-word}
+.ix-opt.on .ix-opt-lbl{color:#065F46}
+.ix-opt-desc{font-size:12.5px;color:#64748B;line-height:1.45;margin-top:3px;word-break:break-word}
+.ix-other-wrap{margin-top:9px}
+.ix-input,.ix-textarea{
+  width:100%;border:1.5px solid #DCE0E8;border-radius:11px;padding:10px 12px;
+  font:14.5px/1.45 inherit;color:var(--fg);background:#FAFBFD;outline:none;
+}
+.ix-input:focus,.ix-textarea:focus{border-color:var(--green);background:#fff}
+.ix-textarea{resize:vertical;min-height:86px}
+.ix-tool-row{display:flex;align-items:center;gap:8px;margin-bottom:9px;flex-wrap:wrap}
+.ix-tool-chip{
+  font:700 12px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace;
+  background:#F1F5F9;color:#334155;padding:3px 9px;border-radius:7px;border:1px solid #E2E8F0;
+}
+.ix-summary{font-size:15px;font-weight:700;color:#111827;line-height:1.5;margin-bottom:10px;white-space:pre-wrap;word-break:break-word}
+.ix-detail-card{
+  border:1px solid #DCE3EC;border-radius:11px;background:#F6F8FA;overflow:hidden;margin-bottom:8px;
+}
+.ix-detail-hdr{
+  display:flex;align-items:center;justify-content:space-between;padding:5px 10px;
+  background:#EDF1F7;font-size:11px;font-weight:700;color:#64748B;
+}
+.ix-detail-pre{
+  margin:0;padding:10px 12px;max-height:200px;overflow:auto;
+  font:12.5px/1.48 ui-monospace,SFMono-Regular,Consolas,monospace;color:#1E293B;
+  white-space:pre-wrap;word-break:break-all;user-select:text;-webkit-user-select:text;
+}
+.ix-foot{
+  flex-shrink:0;border-top:1px solid #EEF1F5;background:#fff;
+  padding:11px 16px calc(14px + env(safe-area-inset-bottom));
+  display:flex;flex-direction:column;gap:8px;
+}
+.ix-foot-row{display:flex;gap:10px;align-items:center}
+.ix-foot-row .btn{padding:11px 14px;font-size:14.5px}
+.ix-btn-allow-sec{background:#EAF8F0;color:#067A3D;border:1px solid #BBF7D0}
+.ix-btn-deny{background:#F3F4F6;color:#374151}
+.ix-btn-cancel{background:#FEF2F2;color:#DC2626}
 </style>
 </head>
 <body>
@@ -693,6 +931,15 @@ header.topbar{
         <span id="voice-bar-txt">正在语音播报…</span>
       </div>
       <button class="vb-stop" id="btn-voice-stop">停止播报</button>
+    </div>
+
+    <div id="ix-banner" class="hidden" onclick="onIxBannerTap()">
+      <div class="ixb-left">
+        <span class="ixb-dot"></span>
+        <span class="ixb-txt" id="ix-banner-txt">等待你的回答</span>
+        <span class="ixb-cnt hidden" id="ix-banner-cnt">1</span>
+      </div>
+      <button class="ixb-btn" type="button" id="ix-banner-btn">处理</button>
     </div>
 
     <div id="messages"></div>
@@ -862,7 +1109,7 @@ header.topbar{
   </div>
 </div>
 
-<!-- Employee Quick Model & Thinking Effort Slider Bottom Sheet -->
+<!-- Employee quick settings -->
 <div id="emp-cfg-mask" onclick="closeEmpQuickSheet()">
   <div id="emp-cfg-box" onclick="event.stopPropagation()">
     <div class="ec-hdr">
@@ -871,6 +1118,7 @@ header.topbar{
         <div class="ec-title"><span id="ec-name">员工</span><span class="eng-tag" id="ec-tag">AI</span></div>
         <div class="ec-sub" id="ec-sub">当前模型与思考强度</div>
       </div>
+      <button class="ec-m-chip" id="ec-quota" hidden onclick="openEmpQuota()">额度</button>
       <button class="icon-btn" onclick="closeEmpQuickSheet()" aria-label="关闭">✕</button>
     </div>
 
@@ -893,10 +1141,55 @@ header.topbar{
       </div>
     </div>
 
+    <div class="ec-sec" id="ec-speed" hidden>
+      <div class="ec-sec-hdr">
+        <span class="ec-sec-title">响应速度</span>
+        <span class="ec-sec-hint" id="ec-speed-hint"></span>
+      </div>
+      <div id="ec-speed-options" role="group" aria-label="Codex 响应速度">
+        <button type="button" class="ec-m-chip" data-speed="">跟随设置</button>
+        <button type="button" class="ec-m-chip" data-speed="default">标准</button>
+        <button type="button" class="ec-m-chip" data-speed="fast">加速 Fast</button>
+      </div>
+    </div>
+
     <div class="ec-foot">
       <button class="btn ghost" id="btn-ec-reset" style="flex:0 0 auto;width:auto;padding:11px 14px">恢复默认</button>
       <button class="btn primary" id="btn-ec-apply" style="flex:1">应用切换</button>
     </div>
+  </div>
+</div>
+
+<dialog id="quota-dialog" aria-labelledby="quota-title">
+  <div class="ec-hdr"><strong class="ec-hmid" id="quota-title"></strong>
+    <button class="icon-btn" aria-label="关闭" onclick="document.getElementById('quota-dialog').close()">✕</button>
+  </div>
+  <p id="quota-result" role="status"></p>
+  <div id="quota-windows"></div>
+  <button class="ec-m-chip" id="quota-refresh" onclick="openEmpQuota()">刷新额度</button>
+</dialog>
+
+<!-- Interactive Question & Tool Approval Bottom-Sheet Modal -->
+<div id="ix-mask" onclick="collapseInteractionModal()">
+  <div id="ix-box" onclick="event.stopPropagation()">
+    <div class="ix-hdr">
+      <div class="ec-av" id="ix-av"></div>
+      <div class="ix-hmid">
+        <div class="ix-htitle">
+          <span id="ix-emp-name">AI</span>
+          <span class="eng-tag" id="ix-eng-tag">AI</span>
+          <span class="ix-qcnt hidden" id="ix-qcnt"></span>
+        </div>
+        <div class="ix-hsub" id="ix-hsub">需要你的回答</div>
+      </div>
+      <button class="ix-min-btn" type="button" id="btn-ix-min" onclick="collapseInteractionModal()">先看对话</button>
+    </div>
+    <div class="ix-stepper hidden" id="ix-stepper">
+      <div class="ix-step-row" id="ix-step-row"></div>
+      <div class="ix-step-bar"><div class="ix-step-bar-fill" id="ix-step-fill" style="width:100%"></div></div>
+    </div>
+    <div class="ix-body" id="ix-body"></div>
+    <div class="ix-foot" id="ix-foot"></div>
   </div>
 </div>
 
@@ -918,6 +1211,7 @@ let state = {
   queued: [],
   boundEmployeeId: '',
   pendingAtts: [],
+  pendingInteractions: [],
   drawerTab: 'local', // 'local' | 'external'
   extEngine: 'all',
   extProjects: [],
@@ -938,6 +1232,9 @@ let state = {
 };
 let apiSeq = 0;
 let lastSseTs = 0;
+let currentStreamMode = '';
+let lastBootstrapOkTs = 0;
+let silentSyncInFlight = false;
 let busySyncTimer = null;
 const apiWaiters = new Map();
 const imgWaiters = new Map();
@@ -946,6 +1243,7 @@ const imgFullCache = new Map();
 const imgInFlight = new Map();
 const convCache = new Map();
 const expandedTools = new Set();
+const expandedTlSegs = new Map();
 const expandedFullReplies = new Set();
 let convImages = []; // ordered unique image paths across the active conversation
 let selectToken = 0;
@@ -954,6 +1252,10 @@ let upHideTimer = null;
 let activeUploadId = '';
 let autoRetryingFailed = false;
 let lpFired = false;
+let ixActiveId = '';
+const ixCollapsedIds = new Set();
+const ixDrafts = new Map();
+let ixSubmitting = false;
 
 function escHtml(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 function unescHtml(s){return String(s||'').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&amp;/g,'&')}
@@ -1011,8 +1313,12 @@ window.__onApiResult = function(reqId, raw){
       w.resolve(res.body ? JSON.parse(res.body) : {});
     } else {
       let msg = res.error || ('HTTP ' + res.code);
-      try { const j = JSON.parse(res.body); if(j.error) msg = j.error; } catch {}
-      w.reject(new Error(msg));
+      let errCode = '';
+      try { const j = JSON.parse(res.body); if(j.error) msg = j.error; if(j.code) errCode = j.code; } catch {}
+      const err = new Error(msg);
+      err.status = res.code;
+      err.code = errCode;
+      w.reject(err);
     }
   } catch(e){ w.reject(e); }
 };
@@ -1293,12 +1599,15 @@ function restoreDraft(convId){
 }
 
 window.__onStreamState = function(mode){
+  currentStreamMode = mode || '';
   updateConnPill(mode);
   if(mode === 'revoked'){
     showPairView('该手机设备的信任权限已被电脑端吊销。', 'err');
   } else if(mode === 'lan' || mode === 'wan' || mode === 'connected'){
     lastSseTs = Date.now();
-    loadBootstrap(false);
+    if(!lastBootstrapOkTs || (Date.now() - lastBootstrapOkTs) > 15000){
+      loadBootstrap(false);
+    }
     if(state.activeConvId){
       refreshActiveConversationSilent();
       autoRetryFailedMessages();
@@ -1321,7 +1630,12 @@ function upsertStateMessage(msg){
 }
 
 function messagesSig(msgs, busy){
-  return (busy ? '1|' : '0|') + msgs.map(m => `${m.id}:${m.status}:${(m.content||'').length}:${(m.tool_events||[]).length}`).join(',');
+  return (busy ? '1|' : '0|') + msgs.map(m => {
+    const tl = Array.isArray(m.timeline) ? m.timeline : [];
+    const lastTl = tl.length ? tl[tl.length - 1] : null;
+    const tlTag = lastTl ? `${tl.length}:${lastTl.kind}:${lastTl.status||''}:${lastTl.done?1:0}:${(lastTl.text||lastTl.output||'').length}` : '0';
+    return `${m.id}:${m.status}:${m.meta||''}:${(m.content||'').length}:${(m.tool_events||[]).length}:${tlTag}`;
+  }).join(',');
 }
 
 function updateConvCacheFromState(){
@@ -1345,6 +1659,18 @@ window.__onStreamEvent = function(evType, raw){
     showPairView('电脑端已吊销本设备的信任权限。', 'err');
     return;
   }
+  if(evType === 'interaction_sync'){
+    reconcilePendingInteractions(Array.isArray(data.interactions) ? data.interactions : [], {autoOpen: true});
+    return;
+  }
+  if(evType === 'interaction_request' && data.interaction){
+    onInteractionRequestEvent(data.interaction);
+    return;
+  }
+  if(evType === 'interaction_resolved'){
+    onInteractionResolvedEvent(data);
+    return;
+  }
   if(evType === 'conversation_created'){ loadBootstrap(false); return; }
   if(evType === 'employees_updated'){
     if(Array.isArray(data.employees) && data.employees.length){
@@ -1362,6 +1688,10 @@ window.__onStreamEvent = function(evType, raw){
     if($('emp-cfg-mask').classList.contains('show') && empCfgState.empId){
       const curEmp = state.employees.find(x => x.id === empCfgState.empId);
       if(curEmp){
+        if(curEmp.engine === 'codex' && !empCfgState.modelOrEffortEdited){
+          empCfgState.model = curEmp.configured_model || '';
+          empCfgState.effort = curEmp.configured_effort || '';
+        }
         renderEmpCfgModels(curEmp);
         renderEmpCfgSlider(curEmp);
       }
@@ -1400,7 +1730,21 @@ window.__onStreamEvent = function(evType, raw){
       if(m.tool_events[m.tool_events.length - 1] !== data.tool) m.tool_events.push(data.tool);
       scheduleInPlaceStreamUpdate(m);
     }
+  } else if(evType === 'message_timeline'){
+    const m = state.messages.find(x => x.id === data.message_id);
+    if(m && data.event){
+      if(!Array.isArray(m.timeline)) m.timeline = [];
+      if(applyTimelineEvent(m.timeline, data.event)){
+        scheduleInPlaceStreamUpdate(m);
+      }
+    } else if(!m){
+      refreshActiveConversationSilent();
+    }
   } else if(evType === 'message_done' && data.message){
+    if(pendingStreamMsg && pendingStreamMsg.id === data.message.id){
+      if(streamTimer){ clearTimeout(streamTimer); streamTimer = null; }
+      pendingStreamMsg = null;
+    }
     upsertStateMessage(data.message);
     if(Array.isArray(data.running_employee_ids)) state.runningEmployeeIds = data.running_employee_ids;
     updateConvCacheFromState();
@@ -1483,6 +1827,8 @@ window.__onFileUploaded = function(ok, raw, uploadId){
 };
 
 window.__onAndroidBack = function(){
+  if($('ix-mask').classList.contains('show')){ collapseInteractionModal(); return true; }
+  if($('quota-dialog').open){ $('quota-dialog').close(); return true; }
   if($('emp-cfg-mask').classList.contains('show')){ closeEmpQuickSheet(); return true; }
   if($('sheet-mask').classList.contains('show')){ closeSheet(); return true; }
   if($('lightbox').classList.contains('show')){ closeLightbox(); return true; }
@@ -1532,6 +1878,437 @@ function splitVoiceReply(raw){
   return {isVoice: true, voiceText: rest.trim(), fullText: ''};
 }
 
+function applyTimelineEvent(timeline, ev){
+  if(!Array.isArray(timeline) || !ev || typeof ev !== 'object') return false;
+  const op = String(ev.op || '').trim();
+  if(!op) return false;
+  if(op === 'thinking_delta'){
+    const delta = String(ev.delta || '');
+    if(!delta) return false;
+    const sid = String(ev.id || '');
+    let target = null;
+    if(sid){
+      for(let i = timeline.length - 1; i >= 0; i--){
+        if(timeline[i].kind === 'thinking' && timeline[i].id === sid){ target = timeline[i]; break; }
+      }
+    }
+    if(!target && timeline.length){
+      const last = timeline[timeline.length - 1];
+      if(last.kind === 'thinking' && !last.done && (!sid || !last.id)) target = last;
+    }
+    if(target){
+      target.text = String(target.text || '') + delta;
+      if(sid && !target.id) target.id = sid;
+      return true;
+    }
+    timeline.push({kind: 'thinking', id: sid || `th_${timeline.length}`, text: delta, done: false});
+    return true;
+  }
+  if(op === 'thinking_done'){
+    const sid = String(ev.id || '');
+    let changed = false;
+    for(let i = timeline.length - 1; i >= 0; i--){
+      if(timeline[i].kind === 'thinking' && (!sid || timeline[i].id === sid)){
+        if(!timeline[i].done){ timeline[i].done = true; changed = true; }
+        if(sid) break;
+      }
+    }
+    return changed;
+  }
+  if(op === 'tool_start'){
+    if(timeline.length && timeline[timeline.length - 1].kind === 'thinking' && !timeline[timeline.length - 1].done){
+      timeline[timeline.length - 1].done = true;
+    }
+    const tid = String(ev.id || `tool_${timeline.length}`);
+    const title = String(ev.title || ev.name || '执行步骤').trim();
+    const name = String(ev.name || '').trim();
+    const detail = String(ev.detail || '').trim();
+    const status = String(ev.status || 'running').trim();
+    for(let i = timeline.length - 1; i >= 0; i--){
+      const seg = timeline[i];
+      if(seg.kind === 'tool' && seg.id === tid){
+        if(title && (title.length > String(seg.title || '').length || seg.title === seg.name)) seg.title = title;
+        if(detail && !seg.detail) seg.detail = detail;
+        if(name && !seg.name) seg.name = name;
+        return true;
+      }
+    }
+    timeline.push({kind: 'tool', id: tid, name, title, detail, status, output: ''});
+    return true;
+  }
+  if(op === 'tool_update'){
+    const tid = String(ev.id || '');
+    let target = null;
+    if(tid){
+      for(let i = timeline.length - 1; i >= 0; i--){
+        if(timeline[i].kind === 'tool' && timeline[i].id === tid){ target = timeline[i]; break; }
+      }
+    }
+    if(!target){
+      for(let i = timeline.length - 1; i >= 0; i--){
+        if(timeline[i].kind === 'tool' && timeline[i].status === 'running'){ target = timeline[i]; break; }
+      }
+    }
+    if(!target){
+      if(!ev.title) return false;
+      timeline.push({
+        kind: 'tool', id: tid || `tool_${timeline.length}`, name: String(ev.name || ''),
+        title: String(ev.title || '执行步骤'), detail: String(ev.detail || ''),
+        status: String(ev.status || 'done'), output: String(ev.output || ''),
+      });
+      return true;
+    }
+    if(ev.title) target.title = String(ev.title);
+    if(ev.detail) target.detail = String(ev.detail);
+    if(ev.status) target.status = String(ev.status);
+    if(ev.output){
+      const outS = String(ev.output).trim();
+      if(outS) target.output = outS.slice(0, 1600);
+    }
+    return true;
+  }
+  if(op === 'text_delta'){
+    const delta = String(ev.delta || '');
+    if(!delta) return false;
+    if(timeline.length && timeline[timeline.length - 1].kind === 'thinking' && !timeline[timeline.length - 1].done){
+      timeline[timeline.length - 1].done = true;
+    }
+    const sid = String(ev.id || '');
+    if(timeline.length && timeline[timeline.length - 1].kind === 'text'){
+      const last = timeline[timeline.length - 1];
+      const prevId = String(last.id || '');
+      if(!sid || !prevId || prevId === sid){
+        last.text = String(last.text || '') + delta;
+        return true;
+      }
+      const prevTxt = String(last.text || '');
+      const sep = (prevTxt && !prevTxt.endsWith('\n') && !delta.startsWith('\n')) ? '\n\n' : '';
+      last.text = prevTxt + sep + delta;
+      last.id = sid;
+      return true;
+    }
+    timeline.push({kind: 'text', id: sid || `txt_${timeline.length}`, text: delta});
+    return true;
+  }
+  return false;
+}
+
+function hasInlineTimeline(m){
+  if(!m || m.sender_type !== 'agent') return false;
+  if(!Array.isArray(m.timeline) || !m.timeline.length) return false;
+  if(m.status !== 'error' && splitVoiceReply(m.content || '').isVoice) return false;
+  return m.timeline.some(s => s && (s.kind === 'thinking' || s.kind === 'tool' || s.kind === 'text'));
+}
+
+function parseWorkSeconds(meta, timestamp, isStreaming){
+  const ms = String(meta || '');
+  if(ms){
+    const m = ms.match(/(?:^|[\s·])(\d+(?:\.\d+)?)s(?=$|[\s·])/);
+    if(m){
+      const v = parseFloat(m[1]);
+      if(!Number.isNaN(v) && v >= 0) return v;
+    }
+  }
+  if(isStreaming && timestamp){
+    const t = String(timestamp).trim();
+    const tm = t.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+    if(tm){
+      const dt = new Date(+tm[1], +tm[2] - 1, +tm[3], +tm[4], +tm[5], +tm[6]);
+      const diff = (Date.now() - dt.getTime()) / 1000;
+      if(!Number.isNaN(diff) && diff >= 0 && diff < 86400 * 7) return diff;
+    }
+  }
+  return null;
+}
+
+function formatWorkDuration(sec){
+  if(sec === null || sec === undefined || Number.isNaN(sec)) return '';
+  if(sec < 1) return sec >= 0.1 ? `${sec.toFixed(1)}s` : '<1s';
+  const totalS = Math.round(sec);
+  if(totalS < 60) return `${totalS}s`;
+  const mins = Math.floor(totalS / 60);
+  const remS = totalS % 60;
+  if(mins < 60) return remS ? `${mins}m ${remS}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remM = mins % 60;
+  return remM ? `${hrs}h ${remM}m` : `${hrs}h`;
+}
+
+function classifyToolCategory(title, name){
+  const t = String(title || '');
+  const sp = t.indexOf('  ');
+  const verb = sp > 0 ? t.slice(0, sp).trim() : '';
+  const lowN = String(name || '').trim().toLowerCase();
+  if(['读取','浏览','查找','检索'].includes(verb) || ['read','read_file','view_file','view_file_outline','view_code_item','grep','grep_search','glob','list_dir','find_by_name'].includes(lowN)){
+    return '查阅文件';
+  }
+  if(verb === '命令' || ['bash','run_command','shell','powershell','pwsh','commandexecution','command_execution'].includes(lowN)){
+    return '运行命令';
+  }
+  if(['编辑','写入'].includes(verb) || ['edit','edit_file','write','write_file','filechange','file_change','apply_patch','replace_file_content','multi_replace_file_content'].includes(lowN)){
+    return '编辑文件';
+  }
+  if(['搜索','抓取'].includes(verb) || ['websearch','web_search','search_web','webfetch','read_url_content'].includes(lowN)){
+    return '联网搜索';
+  }
+  if(verb === '询问用户' || ['askuserquestion','ask_question','ask_user_question','request_user_input'].includes(lowN)){
+    return '询问确认';
+  }
+  if(verb === '生图' || lowN.includes('image')){
+    return '生成图片';
+  }
+  if(verb === '子代理' || ['agent','task','invoke_subagent'].includes(lowN)){
+    return '子代理协作';
+  }
+  if(['update_steps','todowrite','task_boundary'].includes(lowN)){
+    return '更新进度';
+  }
+  return '调用工具';
+}
+
+function splitTimelineProcess(effSegs){
+  let lastProc = -1;
+  for(let i = 0; i < effSegs.length; i++){
+    if(effSegs[i].kind === 'thinking' || effSegs[i].kind === 'tool') lastProc = i;
+  }
+  if(lastProc < 0) return {processSegs: [], finalSegs: effSegs.slice()};
+  return {
+    processSegs: effSegs.slice(0, lastProc + 1),
+    finalSegs: effSegs.slice(lastProc + 1),
+  };
+}
+
+function summarizeProcessHeader(processSegs, isStreaming, hasFinalOutput, workSec){
+  const thinkSegs = processSegs.filter(s => s.kind === 'thinking');
+  const toolSegs = processSegs.filter(s => s.kind === 'tool');
+  const nTools = toolSegs.length;
+  const nDone = toolSegs.filter(s => String(s.status || 'done') !== 'running').length;
+  const nErr = toolSegs.filter(s => String(s.status || '') === 'error').length;
+  const thinkChars = thinkSegs.reduce((acc, s) => acc + String(s.text || '').trim().length, 0);
+  const hasLiveThink = thinkSegs.some(s => !s.done);
+  const hasRunningTool = toolSegs.some(s => String(s.status || '') === 'running');
+
+  const cats = [];
+  for(const s of toolSegs){
+    const c = classifyToolCategory(s.title, s.name);
+    if(!cats.includes(c)) cats.push(c);
+  }
+  const durTxt = formatWorkDuration(workSec);
+  const isLivePhase = !!(isStreaming && !hasFinalOutput);
+
+  if(isLivePhase){
+    const parts = [];
+    if(hasRunningTool){
+      parts.push(nTools > 1 ? `正在执行（${nDone}/${nTools} 步）` : '正在执行…');
+    } else if(hasLiveThink){
+      parts.push('思考中…');
+      if(nTools) parts.push(`已完成 ${nTools} 步`);
+      else if(thinkChars) parts.push(`${thinkChars} 字`);
+    } else {
+      parts.push(nTools ? `处理中 · ${nTools} 步` : '思考中…');
+    }
+    if(durTxt) parts.push(`已进行 ${durTxt}`);
+    if(cats.length) parts.push(cats.slice(0, 3).join('、'));
+    return {header: parts.join(' · '), isLivePhase: true};
+  }
+
+  const parts = [];
+  if(nTools > 0){
+    if(durTxt) parts.push(`已工作 ${durTxt}`);
+    parts.push(`${nTools} 步` + (nErr ? `（${nErr} 项异常）` : ''));
+    if(cats.length) parts.push(cats.slice(0, 3).join('、'));
+  } else {
+    parts.push(durTxt ? `已思考 ${durTxt}` : '思考过程');
+    if(thinkChars) parts.push(`${thinkChars} 字`);
+  }
+  return {header: parts.join(' · '), isLivePhase: false};
+}
+
+function buildEffectiveTimelineSegs(m){
+  const isStreaming = m.status === 'streaming';
+  const isErr = m.status === 'error';
+  const effSegs = (m.timeline || []).filter(s => s && (s.kind === 'thinking' || s.kind === 'tool' || s.kind === 'text')).map(s => Object.assign({}, s));
+  const hasText = effSegs.some(s => s.kind === 'text' && String(s.text || '').trim());
+  const cleanContent = String(m.content || '').trim();
+  if(!isStreaming && cleanContent){
+    if(!hasText){
+      effSegs.push({kind: 'text', id: '_fallback_txt', text: cleanContent, _isErr: isErr});
+    } else if(isErr && cleanContent.includes('⚠')){
+      const errTail = cleanContent.slice(cleanContent.lastIndexOf('⚠')).trim();
+      const lastTxtSeg = [...effSegs].reverse().find(s => s.kind === 'text');
+      if(errTail && (!lastTxtSeg || !String(lastTxtSeg.text || '').includes(errTail))){
+        effSegs.push({kind: 'text', id: '_err_tail', text: errTail, _isErr: true});
+      }
+    }
+  }
+  return effSegs;
+}
+
+function renderProcessBlockInner(m, processSegs, hasFinalOutput){
+  const isStreaming = m.status === 'streaming';
+  const workSec = parseWorkSeconds(m.meta, m.timestamp, isStreaming);
+  const {header, isLivePhase} = summarizeProcessHeader(processSegs, isStreaming, hasFinalOutput, workSec);
+  const procKey = isLivePhase ? '_proc_live' : '_proc_done';
+  const procFullKey = `${m.id}:${procKey}`;
+  const procDefExp = isLivePhase;
+  const procExp = expandedTlSegs.has(procFullKey) ? !!expandedTlSegs.get(procFullKey) : procDefExp;
+  const liveShowAll = !!expandedTlSegs.get(`${m.id}:_proc_live_all`);
+  const midEnc = encodeURIComponent(m.id);
+  const keyEnc = encodeURIComponent(procKey);
+  const arrow = procExp ? '▾' : '▸';
+
+  let bodyHtml = '';
+  if(procExp){
+    const glyphMap = {running: '●', done: '✓', error: '✗', denied: '⊘'};
+    let visible = processSegs.map((seg, idx) => ({seg, idx}));
+    const items = [];
+    if(isLivePhase && !liveShowAll && visible.length > 7){
+      const hiddenCnt = visible.length - 6;
+      visible = visible.slice(-6);
+      items.push(`<div class="tl-proc-clip" onclick="toggleTlLiveAll('${midEnc}')">… 较早的 ${hiddenCnt} 步已折叠（点击展开全部）</div>`);
+    }
+    for(const {seg, idx} of visible){
+      const sid = String(seg.id || `seg_${idx}`);
+      const key = `${m.id}:${sid}`;
+      const domId = `tl_${escHtml(m.id)}_${idx}`;
+      const sidEnc = encodeURIComponent(sid);
+      if(seg.kind === 'thinking'){
+        const rawT = String(seg.text || '').trim();
+        const done = !!seg.done || !isStreaming || hasFinalOutput;
+        const defExp = !done;
+        const exp = expandedTlSegs.has(key) ? !!expandedTlSegs.get(key) : defExp;
+        const tArrow = exp ? '▾' : '▸';
+        const nChars = rawT.length;
+        const lbl = !done
+          ? (nChars ? `${tArrow} 思考中…（${nChars} 字）` : `${tArrow} 思考中…`)
+          : (nChars ? `${tArrow} 思考过程 · ${nChars} 字` : `${tArrow} 思考过程`);
+        let dispTxt = rawT;
+        if(!done && rawT){
+          const lns = rawT.split(/\r?\n/).filter(l => l.trim());
+          const tail = lns.slice(-5).join('\n');
+          dispTxt = (lns.length > 5 || tail.length > 360) ? ('… ' + tail.slice(-360).trimStart()) : tail;
+        }
+        const clickAttr = rawT ? ` onclick="toggleTlSeg('${midEnc}','${sidEnc}',${defExp?1:0},'${domId}')"` : '';
+        items.push(`<div class="tl-think-hdr ${done?'':'live'}" id="${domId}_h"${clickAttr}>${escHtml(lbl)}</div>`);
+        if(rawT){
+          items.push(`<div class="tl-think-body ${exp?'':'hidden'}" id="${domId}_b">${escHtml(dispTxt)}</div>`);
+        }
+      } else if(seg.kind === 'tool'){
+        const title = String(seg.title || seg.name || '执行步骤').trim();
+        const detail = String(seg.detail || '').trim();
+        const output = String(seg.output || '').trim();
+        const st = String(seg.status || 'done').trim();
+        const stCls = glyphMap[st] ? st : 'done';
+        const glyph = glyphMap[stCls];
+        let verb = '步骤', target = title;
+        const spIdx = title.indexOf('  ');
+        if(spIdx > 0){
+          verb = title.slice(0, spIdx).trim();
+          target = title.slice(spIdx + 2).trim();
+        }
+        const hasDet = !!(detail || output);
+        const exp = hasDet && !!expandedTlSegs.get(key);
+        const clickAttr = hasDet ? ` onclick="toggleTlSeg('${midEnc}','${sidEnc}',0,'${domId}')"` : '';
+        const chevHtml = hasDet ? `<span class="tl-chev" id="${domId}_c">${exp ? '▾' : '▸'}</span>` : '';
+        items.push(
+          `<div class="tl-tool ${hasDet?'has-det':''}" id="${domId}_h"${clickAttr}>` +
+          `<span class="tl-glyph ${stCls}">${glyph}</span>` +
+          `<span class="tl-verb">${escHtml(verb)}</span>` +
+          `<span class="tl-target">${escHtml(target)}</span>` +
+          `${chevHtml}</div>`
+        );
+        if(hasDet){
+          let detInner = '';
+          if(detail) detInner += `<div>${escHtml(detail)}</div>`;
+          if(output){
+            if(detail) detInner += `<div class="tl-tool-out-lbl">输出:</div>`;
+            detInner += `<div>${escHtml(output)}</div>`;
+          }
+          items.push(`<div class="tl-tool-det ${exp?'':'hidden'}" id="${domId}_b">${detInner}</div>`);
+        }
+      } else {
+        const note = String(seg.text || '').trim();
+        if(note){
+          items.push(`<div class="tl-proc-note">${escHtml(note)}</div>`);
+        }
+      }
+    }
+    bodyHtml = `<div class="tl-proc-body">${items.join('')}</div>`;
+  }
+
+  return `<div class="tl-proc-hdr ${isLivePhase?'live':''}" onclick="toggleTlProc('${midEnc}','${keyEnc}',${procDefExp?1:0})">` +
+    `<span class="tl-proc-arrow">${arrow}</span>` +
+    `<span class="tl-proc-txt">${escHtml(header)}</span>` +
+    `</div>${bodyHtml}`;
+}
+
+function renderTimelineHtml(m, images){
+  const effSegs = buildEffectiveTimelineSegs(m);
+  const {processSegs, finalSegs} = splitTimelineProcess(effSegs);
+  const hasFinalOutput = finalSegs.some(s => s.kind === 'text' && String(s.text || '').trim());
+  const parts = [];
+  if(processSegs.length){
+    parts.push(`<div class="tl-proc" id="tlproc_${escHtml(m.id)}">${renderProcessBlockInner(m, processSegs, hasFinalOutput)}</div>`);
+  }
+  for(const seg of finalSegs){
+    const txt = String(seg.text || '');
+    if(seg._isErr && txt.startsWith('⚠')){
+      parts.push(`<div class="tl-text tl-err">${escHtml(txt)}</div>`);
+    } else if(txt.trim()){
+      parts.push(`<div class="tl-text">${renderMarkdownHtml(txt, images)}</div>`);
+    }
+  }
+  return `<div class="tl-flow">${parts.join('')}</div>`;
+}
+
+function rerenderProcessBlockOnly(mid){
+  const m = state.messages.find(x => x.id === mid);
+  const wrap = $('tlproc_' + mid);
+  if(!m || !wrap) return;
+  const effSegs = buildEffectiveTimelineSegs(m);
+  const {processSegs, finalSegs} = splitTimelineProcess(effSegs);
+  const hasFinalOutput = finalSegs.some(s => s.kind === 'text' && String(s.text || '').trim());
+  if(!processSegs.length) return;
+  wrap.innerHTML = renderProcessBlockInner(m, processSegs, hasFinalOutput);
+  updateScrollBtn();
+}
+
+window.toggleTlProc = function(midEnc, keyEnc, defExp){
+  const mid = decodeURIComponent(midEnc);
+  const pkey = decodeURIComponent(keyEnc);
+  const fullKey = `${mid}:${pkey}`;
+  const cur = expandedTlSegs.has(fullKey) ? !!expandedTlSegs.get(fullKey) : !!defExp;
+  expandedTlSegs.set(fullKey, !cur);
+  rerenderProcessBlockOnly(mid);
+};
+
+window.toggleTlLiveAll = function(midEnc){
+  const mid = decodeURIComponent(midEnc);
+  expandedTlSegs.set(`${mid}:_proc_live_all`, true);
+  rerenderProcessBlockOnly(mid);
+};
+
+window.toggleTlSeg = function(midEnc, sidEnc, defExp, domId){
+  const mid = decodeURIComponent(midEnc);
+  const sid = decodeURIComponent(sidEnc);
+  const key = `${mid}:${sid}`;
+  const cur = expandedTlSegs.has(key) ? !!expandedTlSegs.get(key) : !!defExp;
+  const next = !cur;
+  expandedTlSegs.set(key, next);
+  const body = $(domId + '_b');
+  if(body) body.classList.toggle('hidden', !next);
+  const chev = $(domId + '_c');
+  if(chev){
+    chev.textContent = next ? '▾' : '▸';
+  } else {
+    const hdr = $(domId + '_h');
+    if(hdr && hdr.textContent){
+      hdr.textContent = hdr.textContent.replace(/^[▸▾]/, next ? '▾' : '▸');
+    }
+  }
+  updateScrollBtn();
+};
+
 function renderMessageBodyInner(m, images){
   const isAgent = m && m.sender_type === 'agent';
   if(!isAgent){
@@ -1539,6 +2316,9 @@ function renderMessageBodyInner(m, images){
   }
   const sp = splitVoiceReply(m.content || '');
   if(!sp.isVoice){
+    if(hasInlineTimeline(m)){
+      return renderTimelineHtml(m, images);
+    }
     return renderMarkdownHtml(m.content || '…', images);
   }
   const isPlaying = state.voice.speaking && state.voice.active_msg_id === m.id;
@@ -1687,15 +2467,21 @@ function scheduleInPlaceStreamUpdate(msg){
   if(streamTimer) return;
   streamTimer = setTimeout(() => {
     streamTimer = null;
-    const m = pendingStreamMsg;
+    const stale = pendingStreamMsg;
     pendingStreamMsg = null;
-    if(!m) return;
+    if(!stale) return;
+    const m = state.messages.find(x => x.id === stale.id) || stale;
     const bodyEl = $('mbody_' + m.id);
     const toolEl = $('mtool_' + m.id);
     if(!bodyEl){ renderMessages(false); return; }
     const imgs = [];
+    const useTl = hasInlineTimeline(m);
     bodyEl.innerHTML = renderMessageBodyInner(m, imgs);
-    if(toolEl && m.tool_events && m.tool_events.length){
+    if(useTl){
+      if(toolEl) toolEl.classList.add('hidden');
+      const detEl = $('mdetail_' + m.id);
+      if(detEl) detEl.classList.add('hidden');
+    } else if(toolEl && m.tool_events && m.tool_events.length){
       const last = m.tool_events[m.tool_events.length - 1];
       const suf = m.tool_events.length > 1 ? `（共 ${m.tool_events.length} 步）` : '';
       toolEl.innerHTML = `<span>⚙ ${escHtml(last)}${suf}</span>`;
@@ -1709,8 +2495,11 @@ function startBusySync(){
   if(busySyncTimer) return;
   busySyncTimer = setInterval(() => {
     if(!state.busy || !state.activeConvId){ stopBusySync(); return; }
-    if(Date.now() - lastSseTs > 1300) refreshActiveConversationSilent();
-  }, 1400);
+    const gap = currentStreamMode === 'wan' ? 2800 : 1400;
+    if(!silentSyncInFlight && Date.now() - lastSseTs > gap){
+      refreshActiveConversationSilent();
+    }
+  }, 1500);
 }
 function stopBusySync(){
   if(busySyncTimer){ clearInterval(busySyncTimer); busySyncTimer = null; }
@@ -1718,7 +2507,9 @@ function stopBusySync(){
 
 async function refreshActiveConversationSilent(){
   const cid = state.activeConvId;
-  if(!cid) return;
+  if(!cid || silentSyncInFlight) return;
+  silentSyncInFlight = true;
+  const reqStartedAt = Date.now();
   try{
     const data = await callApi('GET', 'api/conversations/' + encodeURIComponent(cid) + '/messages');
     if(cid !== state.activeConvId) return;
@@ -1755,7 +2546,12 @@ async function refreshActiveConversationSilent(){
         }
       }
     }
-  }catch{}
+    if(Array.isArray(data.pending_interactions)){
+      reconcilePendingInteractions(data.pending_interactions, {autoOpen: true, fetchedAt: reqStartedAt});
+    }
+  }catch{} finally {
+    silentSyncInFlight = false;
+  }
 }
 
 function updateConnPill(mode){
@@ -1777,6 +2573,7 @@ function setPairStatus(msg, cls){
 
 function showPairView(msg, cls){
   stopBusySync();
+  clearAllInteractionUi();
   B.disconnectStream();
   $('chat-view').classList.add('hidden');
   $('pair-view').classList.remove('hidden');
@@ -1830,8 +2627,10 @@ function enterChatView(){
 }
 
 async function loadBootstrap(openDefault){
+  const reqStartedAt = Date.now();
   try{
     const data = await callApi('GET', 'api/bootstrap');
+    lastBootstrapOkTs = Date.now();
     diskWriteJson('bootstrap', data);
     state.userAvatar = data.user_avatar || '';
     state.projects = data.projects || [];
@@ -1849,9 +2648,14 @@ async function loadBootstrap(openDefault){
       // Already hydrated instantly from disk cache -> silently check for newer messages
       refreshActiveConversationSilent();
     }
+    if(Array.isArray(data.pending_interactions)){
+      reconcilePendingInteractions(data.pending_interactions, {autoOpen: true, fetchedAt: reqStartedAt});
+    }
   }catch(e){
     if(e.message !== 'UNAUTHORIZED'){
-      updateConnPill('reconnecting');
+      if(currentStreamMode !== 'lan' && currentStreamMode !== 'wan' && currentStreamMode !== 'connected'){
+        updateConnPill('reconnecting');
+      }
       if(!state.messages.length) $('hdr-sub').textContent = '连接电脑中…';
     }
   }
@@ -1897,6 +2701,7 @@ async function selectConversation(convId){
     if(state.messages.length) renderMessages(true);
   }
 
+  const reqStartedAt = Date.now();
   try{
     const data = await callApi('GET', 'api/conversations/' + encodeURIComponent(convId) + '/messages');
     if(tok !== selectToken) return;
@@ -1921,6 +2726,15 @@ async function selectConversation(convId){
     seedVoiceBaselineFromList(convId, mergedMsgs, true);
     saveConvCache(convId, c, mergedMsgs);
     if(newBusy) startBusySync(); else stopBusySync();
+    // Clear collapsed flags for the conversation we just deliberately navigated into
+    for(const ix of state.pendingInteractions){
+      if(ix.conversation_id === convId) ixCollapsedIds.delete(ix.id);
+    }
+    if(Array.isArray(data.pending_interactions)){
+      reconcilePendingInteractions(data.pending_interactions, {autoOpen: true, fetchedAt: reqStartedAt});
+    } else {
+      syncInteractionUi({autoOpen: true});
+    }
   }catch(e){
     if(tok === selectToken && e.message !== 'UNAUTHORIZED'){
       if(!cached) B.showToast('加载对话失败: ' + e.message);
@@ -2137,6 +2951,669 @@ function openSheet(title, actions){
   $('sheet-mask').classList.add('show');
 }
 window.closeSheet = function(){ $('sheet-mask').classList.remove('show'); };
+
+/* ========== Interactive Question & Tool Approval Modal (Mobile <-> Desktop Sync) ========== */
+function clearAllInteractionUi(){
+  state.pendingInteractions = [];
+  ixActiveId = '';
+  ixSubmitting = false;
+  ixCollapsedIds.clear();
+  ixDrafts.clear();
+  if($('ix-mask')) $('ix-mask').classList.remove('show');
+  if($('ix-banner')) $('ix-banner').classList.add('hidden');
+}
+
+function getOrCreateIxDraft(ix){
+  if(!ix || !ix.id) return null;
+  if(ixDrafts.has(ix.id)) return ixDrafts.get(ix.id);
+  const qMap = {};
+  if(ix.kind === 'question'){
+    const qs = Array.isArray(ix.questions) ? ix.questions : [];
+    qs.forEach((q, idx) => {
+      const qid = String(q.id || ('q_' + idx));
+      const opts = Array.isArray(q.options) ? q.options : [];
+      const multi = !!(q.multi_select || q.multiSelect);
+      const sel = new Set();
+      if(opts.length > 0 && !multi && opts[0] && opts[0].label){
+        sel.add(String(opts[0].label));
+      }
+      qMap[qid] = {selected: sel, other: '', free: ''};
+    });
+  }
+  const draft = {qStates: qMap, stepIdx: 0};
+  ixDrafts.set(ix.id, draft);
+  return draft;
+}
+
+function isIxQuestionAnswered(q, st){
+  if(!st) return false;
+  const opts = Array.isArray(q && q.options) ? q.options.filter(o => o && o.label) : [];
+  if(opts.length){
+    return (st.selected && st.selected.size > 0) || !!String(st.other || '').trim();
+  }
+  return !!String(st.free || '').trim();
+}
+
+function findNextPreferredInteraction(excludeCollapsed){
+  const list = state.pendingInteractions || [];
+  if(!list.length) return null;
+  const activeMatches = list.filter(ix => ix.conversation_id === state.activeConvId && (!excludeCollapsed || !ixCollapsedIds.has(ix.id)));
+  if(activeMatches.length) return activeMatches[0];
+  if(excludeCollapsed) return null;
+  return list[0];
+}
+
+function renderIxBanner(){
+  const banner = $('ix-banner');
+  if(!banner) return;
+  const list = state.pendingInteractions || [];
+  if(!list.length || ixActiveId){
+    banner.classList.add('hidden');
+    return;
+  }
+  const target = findNextPreferredInteraction(false);
+  if(!target){
+    banner.classList.add('hidden');
+    return;
+  }
+  const isApproval = target.kind !== 'question';
+  banner.classList.toggle('approval', isApproval);
+  const empName = target.employee_name || 'AI';
+  const sameConv = target.conversation_id && target.conversation_id === state.activeConvId;
+  const where = (!sameConv && (target.conversation_title || target.project_name))
+    ? `（${[target.project_name, target.conversation_title].filter(Boolean).join(' · ')}）`
+    : '';
+  const verb = isApproval ? (target.title || '请求执行权限') : (target.title || '需要你的回答');
+  $('ix-banner-txt').textContent = `${empName}${where} · ${verb}`;
+  const cntEl = $('ix-banner-cnt');
+  if(list.length > 1){
+    cntEl.textContent = `${list.length} 项待处理`;
+    cntEl.classList.remove('hidden');
+  } else {
+    cntEl.classList.add('hidden');
+  }
+  $('ix-banner-btn').textContent = sameConv ? '展开回答' : '立即处理';
+  banner.classList.remove('hidden');
+}
+
+function syncInteractionUi(opts){
+  const autoOpen = !opts || opts.autoOpen !== false;
+  if(ixActiveId){
+    const stillExists = state.pendingInteractions.some(x => x.id === ixActiveId);
+    if(!stillExists){
+      ixActiveId = '';
+      ixSubmitting = false;
+      $('ix-mask').classList.remove('show');
+    } else {
+      updateIxHeaderOnly();
+    }
+  }
+  if(!ixActiveId && autoOpen){
+    const candidate = findNextPreferredInteraction(true);
+    if(candidate){
+      openInteractionModal(candidate.id);
+      return;
+    }
+  }
+  renderIxBanner();
+}
+
+function reconcilePendingInteractions(serverList, opts){
+  const incoming = Array.isArray(serverList) ? serverList.filter(x => x && x.id) : [];
+  const fetchedAt = (opts && typeof opts.fetchedAt === 'number') ? opts.fetchedAt : 0;
+  const now = Date.now();
+  const prevMap = new Map((state.pendingInteractions || []).map(x => [x.id, x]));
+  const merged = incoming.map(item => {
+    const prev = prevMap.get(item.id);
+    const out = prev ? Object.assign({}, prev, item) : Object.assign({}, item);
+    if(!out._seenAt) out._seenAt = now;
+    return out;
+  });
+  const nextIds = new Set(merged.map(x => x.id));
+  // Preserve brand-new SSE interactions that arrived after an older HTTP snapshot started!
+  if(fetchedAt > 0){
+    for(const prev of (state.pendingInteractions || [])){
+      if(prev && prev.id && !nextIds.has(prev.id) && (prev._seenAt || 0) > fetchedAt - 1500){
+        merged.push(prev);
+        nextIds.add(prev.id);
+      }
+    }
+  }
+  const hadNewForActive = merged.some(
+    x => !prevMap.has(x.id) && x.conversation_id === state.activeConvId
+  );
+  state.pendingInteractions = merged;
+  for(const k of Array.from(ixDrafts.keys())){
+    if(!nextIds.has(k)) ixDrafts.delete(k);
+  }
+  for(const k of Array.from(ixCollapsedIds)){
+    if(!nextIds.has(k)) ixCollapsedIds.delete(k);
+  }
+  if(hadNewForActive) haptic();
+  syncInteractionUi(opts);
+}
+
+function onInteractionRequestEvent(ix){
+  if(!ix || !ix.id) return;
+  const now = Date.now();
+  const idx = state.pendingInteractions.findIndex(x => x.id === ix.id);
+  if(idx >= 0){
+    state.pendingInteractions[idx] = Object.assign({}, state.pendingInteractions[idx], ix, {_seenAt: now});
+    if(ixActiveId === ix.id){
+      updateIxHeaderOnly();
+    } else {
+      renderIxBanner();
+    }
+    return;
+  }
+  state.pendingInteractions.push(Object.assign({}, ix, {_seenAt: now}));
+  ixCollapsedIds.delete(ix.id);
+  haptic();
+  syncInteractionUi({autoOpen: true});
+}
+
+function onInteractionResolvedEvent(data){
+  const iid = String((data && (data.interaction_id || data.id)) || '');
+  if(!iid) return;
+  const wasActive = (ixActiveId === iid);
+  state.pendingInteractions = state.pendingInteractions.filter(x => x.id !== iid);
+  ixDrafts.delete(iid);
+  ixCollapsedIds.delete(iid);
+  if(wasActive){
+    ixActiveId = '';
+    ixSubmitting = false;
+    $('ix-mask').classList.remove('show');
+    const src = String((data && data.source) || '');
+    if(src === 'desktop'){
+      B.showToast('已在电脑端完成处理');
+    } else if(src === 'cancel'){
+      B.showToast('该询问已取消');
+    }
+  }
+  syncInteractionUi({autoOpen: true});
+}
+
+window.onIxBannerTap = function(){
+  const target = findNextPreferredInteraction(false);
+  if(!target) return;
+  haptic();
+  ixCollapsedIds.delete(target.id);
+  openInteractionModal(target.id);
+};
+
+window.collapseInteractionModal = function(){
+  if(ixActiveId){
+    ixCollapsedIds.add(ixActiveId);
+    ixActiveId = '';
+  }
+  $('ix-mask').classList.remove('show');
+  renderIxBanner();
+};
+
+function resolveIxAvatarInfo(ix){
+  const emp = state.employees.find(e => (ix.employee_id && e.id === ix.employee_id) || e.name === ix.employee_name || e.engine === ix.engine) || {};
+  return {
+    avatar: ix.employee_avatar || emp.avatar || '',
+    color: ix.engine_color || emp.color || '#4F46E5',
+    initials: ix.employee_initials || emp.initials || (ix.employee_name || 'AI').slice(0, 2),
+    short: ix.engine_short || emp.short || 'AI',
+  };
+}
+
+function updateIxHeaderOnly(){
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix) return;
+  const av = resolveIxAvatarInfo(ix);
+  const avEl = $('ix-av');
+  if(av.avatar){
+    avEl.style.background = '#fff';
+    avEl.innerHTML = `<img src="${av.avatar}" alt="${escHtml(av.initials)}">`;
+  } else {
+    avEl.style.background = av.color;
+    avEl.textContent = av.initials;
+  }
+  $('ix-emp-name').textContent = ix.employee_name || 'AI';
+  $('ix-eng-tag').textContent = av.short;
+  const cntEl = $('ix-qcnt');
+  const total = state.pendingInteractions.length;
+  if(total > 1){
+    const pos = Math.max(1, state.pendingInteractions.findIndex(x => x.id === ix.id) + 1);
+    cntEl.textContent = `${pos} / ${total}`;
+    cntEl.classList.remove('hidden');
+  } else {
+    cntEl.classList.add('hidden');
+  }
+  const sameConv = !ix.conversation_id || ix.conversation_id === state.activeConvId;
+  const subParts = [escHtml(ix.title || (ix.kind === 'question' ? '需要你的回答' : '请求执行权限'))];
+  if(!sameConv){
+    const convLbl = [ix.project_name, ix.conversation_title].filter(Boolean).join(' · ') || '其他对话';
+    subParts.push(`<span>来自「${escHtml(convLbl)}」</span>`);
+    subParts.push(`<span class="ix-conv-link" onclick="jumpToIxConv('${escHtml(ix.conversation_id)}')">切过去</span>`);
+  }
+  $('ix-hsub').innerHTML = subParts.join(' · ');
+}
+
+window.jumpToIxConv = function(convId){
+  if(!convId) return;
+  collapseInteractionModal();
+  selectConversation(convId);
+};
+
+function renderIxQuestionStep(ix){
+  const stepper = $('ix-stepper');
+  const stepRow = $('ix-step-row');
+  const stepFill = $('ix-step-fill');
+  const body = $('ix-body');
+  const foot = $('ix-foot');
+  const draft = getOrCreateIxDraft(ix);
+  const qs = Array.isArray(ix.questions) ? ix.questions : [];
+  const total = qs.length;
+
+  if(!total){
+    if(stepper) stepper.classList.add('hidden');
+    body.innerHTML = '<div style="color:var(--muted);font-size:13px">暂无问题内容</div>';
+    foot.innerHTML = `<div class="ix-foot-row">
+      <button type="button" class="btn ghost" id="btn-ix-cancel" style="flex:1" onclick="onIxCancel()">取消</button>
+    </div>`;
+    return;
+  }
+
+  let cur = Number(draft.stepIdx || 0);
+  if(cur < 0) cur = 0;
+  if(cur >= total) cur = total - 1;
+  draft.stepIdx = cur;
+
+  if(total > 1 && stepper){
+    stepper.classList.remove('hidden');
+    const tabsHtml = qs.map((q, idx) => {
+      const qid = String(q.id || ('q_' + idx));
+      const st = draft.qStates[qid];
+      const answered = isIxQuestionAnswered(q, st);
+      const isActive = idx === cur;
+      const cls = isActive ? 'active' : (answered ? 'answered' : '');
+      const numTxt = (answered && !isActive) ? '✓' : String(idx + 1);
+      const rawLbl = String(q.header || '').trim();
+      const tabLbl = rawLbl && rawLbl.length <= 10 ? rawLbl : (rawLbl ? rawLbl.slice(0, 9) + '…' : `第${idx + 1}题`);
+      return `<button type="button" class="ix-step-tab ${cls}" data-step="${idx}" onclick="onIxGoStep(${idx})"><span class="ix-step-num">${numTxt}</span><span>${escHtml(tabLbl)}</span></button>`;
+    }).join('');
+    stepRow.innerHTML = tabsHtml + `<span class="ix-step-prog-lbl">${cur + 1} / ${total}</span>`;
+    if(stepFill) stepFill.style.width = Math.round(((cur + 1) / total) * 100) + '%';
+    const activeTab = stepRow.querySelector('.ix-step-tab.active');
+    if(activeTab && activeTab.scrollIntoView){
+      try { activeTab.scrollIntoView({inline: 'nearest', block: 'nearest'}); } catch {}
+    }
+  } else if(stepper){
+    stepper.classList.add('hidden');
+  }
+
+  const q = qs[cur];
+  const qIdx = cur;
+  const qid = String(q.id || ('q_' + qIdx));
+  const st = (draft && draft.qStates[qid]) || {selected: new Set(), other: '', free: ''};
+  const hdr = String(q.header || '').trim();
+  const qText = String(q.question || hdr || '请提供你的回答').trim();
+  const opts = Array.isArray(q.options) ? q.options.filter(o => o && o.label) : [];
+  const multi = !!(q.multi_select || q.multiSelect);
+  const allowOther = opts.length ? (q.allow_other !== false) : true;
+  const isSecret = !!(q.is_secret || q.isSecret);
+
+  let inner = '';
+  if(hdr && hdr !== qText && !(total > 1 && hdr.length <= 10)){
+    inner += `<div class="ix-q-tag">${escHtml(hdr)}</div>`;
+  }
+  inner += `<div class="ix-q-title">${escHtml(qText)}${opts.length && multi ? '<span class="ix-q-multi">（可多选）</span>' : ''}</div>`;
+  if(opts.length){
+    inner += '<div class="ix-opt-list">' + opts.map((opt, oIdx) => {
+      const lbl = String(opt.label || '').trim();
+      const desc = String(opt.description || '').trim();
+      const on = st.selected.has(lbl);
+      const ind = multi ? (on ? '☑' : '☐') : (on ? '●' : '○');
+      return `<button type="button" class="ix-opt ${on ? 'on' : ''}" data-qidx="${qIdx}" data-oidx="${oIdx}" onclick="onIxToggleOpt(${qIdx},${oIdx})">
+        <span class="ix-opt-ind">${ind}</span>
+        <span class="ix-opt-col">
+          <div class="ix-opt-lbl">${escHtml(lbl)}</div>
+          ${desc ? `<div class="ix-opt-desc">${escHtml(desc)}</div>` : ''}
+        </span>
+      </button>`;
+    }).join('') + '</div>';
+    if(allowOther){
+      const inpType = isSecret ? 'password' : 'text';
+      inner += `<div class="ix-other-wrap"><input class="ix-input ix-other-inp" data-qidx="${qIdx}" type="${inpType}" value="${escHtml(st.other || '')}" placeholder="其他补充或自定义回答（可选）" oninput="onIxOtherInput(${qIdx}, this.value)" onfocus="scrollIxFieldIntoView(this)"></div>`;
+    }
+  } else if(isSecret){
+    inner += `<div class="ix-other-wrap"><input class="ix-input ix-free-inp" data-qidx="${qIdx}" type="password" value="${escHtml(st.free || '')}" placeholder="请输入内容…" oninput="onIxFreeInput(${qIdx}, this.value)" onfocus="scrollIxFieldIntoView(this)"></div>`;
+  } else {
+    inner += `<div class="ix-other-wrap"><textarea class="ix-textarea ix-free-inp" data-qidx="${qIdx}" rows="3" placeholder="请输入你的回答…" oninput="onIxFreeInput(${qIdx}, this.value)" onfocus="scrollIxFieldIntoView(this)">${escHtml(st.free || '')}</textarea></div>`;
+  }
+
+  body.innerHTML = `<div class="ix-q-block ix-step-pane" data-qblock="${qIdx}">${inner}</div>`;
+  body.scrollTop = 0;
+
+  if(total <= 1){
+    foot.innerHTML = `<div class="ix-foot-row">
+      <button type="button" class="btn ghost" id="btn-ix-cancel" style="flex:0 0 auto;width:96px" onclick="onIxCancel()">取消</button>
+      <button type="button" class="btn primary" id="btn-ix-submit" style="flex:1" onclick="onIxSubmitQuestion()">提交回答</button>
+    </div>`;
+  } else {
+    const isFirst = cur === 0;
+    const isLast = cur === total - 1;
+    const cancelBtn = `<button type="button" class="btn ghost" id="btn-ix-cancel" style="flex:0 0 auto;width:${isFirst ? 82 : 66}px;padding:11px 8px" onclick="onIxCancel()">取消</button>`;
+    const prevBtn = isFirst ? '' : `<button type="button" class="btn ghost" id="btn-ix-prev" style="flex:0 0 auto;width:86px;padding:11px 8px" onclick="onIxStepDelta(-1)">上一题</button>`;
+    const nextBtn = isLast
+      ? `<button type="button" class="btn primary" id="btn-ix-submit" style="flex:1" onclick="onIxSubmitQuestion()">提交回答</button>`
+      : `<button type="button" class="btn primary" id="btn-ix-next" style="flex:1" onclick="onIxStepDelta(1)">下一题（${cur + 1}/${total}）</button>`;
+    foot.innerHTML = `<div class="ix-foot-row">${cancelBtn}${prevBtn}${nextBtn}</div>`;
+  }
+}
+
+function updateIxStepTabBadge(qIdx){
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ix.kind !== 'question') return;
+  const qs = Array.isArray(ix.questions) ? ix.questions : [];
+  if(qs.length <= 1) return;
+  const q = qs[qIdx];
+  if(!q) return;
+  const draft = getOrCreateIxDraft(ix);
+  const qid = String(q.id || ('q_' + qIdx));
+  const answered = isIxQuestionAnswered(q, draft.qStates[qid]);
+  const tab = $('ix-step-row') && $('ix-step-row').querySelector(`.ix-step-tab[data-step="${qIdx}"]`);
+  if(!tab) return;
+  const isActive = qIdx === Number(draft.stepIdx || 0);
+  tab.classList.toggle('answered', !isActive && answered);
+  const numEl = tab.querySelector('.ix-step-num');
+  if(numEl) numEl.textContent = (answered && !isActive) ? '✓' : String(qIdx + 1);
+}
+
+window.onIxGoStep = function(idx){
+  if(ixSubmitting) return;
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ix.kind !== 'question') return;
+  const draft = getOrCreateIxDraft(ix);
+  const total = (ix.questions || []).length;
+  const target = Math.max(0, Math.min(total - 1, Number(idx) || 0));
+  if(target === draft.stepIdx) return;
+  haptic();
+  draft.stepIdx = target;
+  renderIxQuestionStep(ix);
+};
+
+window.onIxStepDelta = function(delta){
+  if(ixSubmitting) return;
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ix.kind !== 'question') return;
+  const draft = getOrCreateIxDraft(ix);
+  onIxGoStep((draft.stepIdx || 0) + delta);
+};
+
+function openInteractionModal(iid){
+  const ix = state.pendingInteractions.find(x => x.id === iid);
+  if(!ix) return;
+  ixActiveId = ix.id;
+  ixSubmitting = false;
+  ixCollapsedIds.delete(ix.id);
+  updateIxHeaderOnly();
+  const body = $('ix-body');
+  const foot = $('ix-foot');
+
+  if(ix.kind === 'question'){
+    renderIxQuestionStep(ix);
+  } else {
+    if($('ix-stepper')) $('ix-stepper').classList.add('hidden');
+    const detailClean = String(ix.detail || '').trim();
+    const detailEnc = encodeURIComponent(detailClean);
+    let bodyHtml = '';
+    if(ix.tool_name){
+      bodyHtml += `<div class="ix-tool-row"><span class="ix-tool-chip">${escHtml(ix.tool_name)}</span></div>`;
+    }
+    if(ix.summary){
+      bodyHtml += `<div class="ix-summary">${escHtml(ix.summary)}</div>`;
+    }
+    if(detailClean){
+      bodyHtml += `<div class="ix-detail-card">
+        <div class="ix-detail-hdr"><span>执行详情</span><span class="code-copy" onclick="copyEncoded('${detailEnc}')">复制</span></div>
+        <pre class="ix-detail-pre">${escHtml(detailClean)}</pre>
+      </div>`;
+    }
+    const opts = Array.isArray(ix.options) && ix.options.length ? ix.options : [
+      {id: 'allow', label: '允许本次', kind: 'allow', description: ''},
+      {id: 'allow_session', label: '本会话允许', kind: 'allow_session', description: ''},
+      {id: 'deny', label: '拒绝', kind: 'deny', description: ''},
+    ];
+    const descs = opts.filter(o => o && o.description);
+    if(descs.length){
+      bodyHtml += `<div style="margin-top:8px;font-size:12px;color:#64748B;line-height:1.5">${descs.map(o => `<div>· <strong>${escHtml(o.label)}</strong>：${escHtml(o.description)}</div>`).join('')}</div>`;
+    }
+    body.innerHTML = bodyHtml || '<div class="ix-summary">请确认是否允许继续执行</div>';
+
+    const allowOpts = opts.filter(o => o && o.kind !== 'deny' && o.kind !== 'cancel')
+      .sort((a, b) => (a.kind === 'allow' ? 0 : 1) - (b.kind === 'allow' ? 0 : 1));
+    const denyOpts = opts.filter(o => o && (o.kind === 'deny' || o.kind === 'cancel'));
+
+    const rows = [];
+    if(allowOpts.length){
+      rows.push('<div class="ix-foot-row">' + allowOpts.map((o, idx) => {
+        const cls = idx === 0 ? 'btn primary' : 'btn ix-btn-allow-sec';
+        const encId = encodeURIComponent(String(o.id || ''));
+        return `<button type="button" class="${cls}" style="flex:1" onclick="onIxPickApproval('${encId}', this)">${escHtml(o.label || '允许')}</button>`;
+      }).join('') + '</div>');
+    }
+    if(denyOpts.length){
+      rows.push('<div class="ix-foot-row">' + denyOpts.map(o => {
+        const cls = o.kind === 'cancel' ? 'btn ix-btn-cancel' : 'btn ix-btn-deny';
+        const encId = encodeURIComponent(String(o.id || ''));
+        return `<button type="button" class="${cls}" style="flex:1" onclick="onIxPickApproval('${encId}', this)">${escHtml(o.label || '拒绝')}</button>`;
+      }).join('') + '</div>');
+    }
+    foot.innerHTML = rows.join('');
+  }
+
+  body.scrollTop = 0;
+  $('ix-banner').classList.add('hidden');
+  $('ix-mask').classList.add('show');
+}
+
+window.scrollIxFieldIntoView = function(el){
+  if(!el || !el.scrollIntoView) return;
+  setTimeout(() => {
+    try { el.scrollIntoView({behavior: 'smooth', block: 'center'}); } catch {}
+  }, 220);
+};
+
+function refreshIxQuestionDom(qIdx, q, st){
+  const block = $('ix-body').querySelector(`.ix-q-block[data-qblock="${qIdx}"]`);
+  if(!block) return;
+  const multi = !!(q.multi_select || q.multiSelect);
+  const opts = Array.isArray(q.options) ? q.options.filter(o => o && o.label) : [];
+  block.querySelectorAll('.ix-opt').forEach(btn => {
+    const oIdx = Number(btn.dataset.oidx);
+    const opt = opts[oIdx];
+    if(!opt) return;
+    const on = st.selected.has(String(opt.label).trim());
+    btn.classList.toggle('on', on);
+    const ind = btn.querySelector('.ix-opt-ind');
+    if(ind) ind.textContent = multi ? (on ? '☑' : '☐') : (on ? '●' : '○');
+  });
+}
+
+window.onIxToggleOpt = function(qIdx, oIdx){
+  if(ixSubmitting) return;
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ix.kind !== 'question') return;
+  const q = (ix.questions || [])[qIdx];
+  if(!q) return;
+  const opts = (q.options || []).filter(o => o && o.label);
+  const opt = opts[oIdx];
+  if(!opt) return;
+  const qid = String(q.id || ('q_' + qIdx));
+  const draft = getOrCreateIxDraft(ix);
+  const st = draft.qStates[qid];
+  if(!st) return;
+  const lbl = String(opt.label).trim();
+  const multi = !!(q.multi_select || q.multiSelect);
+  haptic();
+  if(multi){
+    if(st.selected.has(lbl)) st.selected.delete(lbl);
+    else st.selected.add(lbl);
+  } else {
+    st.selected.clear();
+    st.selected.add(lbl);
+    if(st.other){
+      st.other = '';
+      const otherInp = $('ix-body').querySelector(`.ix-other-inp[data-qidx="${qIdx}"]`);
+      if(otherInp) otherInp.value = '';
+    }
+  }
+  refreshIxQuestionDom(qIdx, q, st);
+  updateIxStepTabBadge(qIdx);
+};
+
+window.onIxOtherInput = function(qIdx, val){
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ix.kind !== 'question') return;
+  const q = (ix.questions || [])[qIdx];
+  if(!q) return;
+  const qid = String(q.id || ('q_' + qIdx));
+  const draft = getOrCreateIxDraft(ix);
+  const st = draft.qStates[qid];
+  if(!st) return;
+  st.other = String(val || '');
+  const multi = !!(q.multi_select || q.multiSelect);
+  if(!multi && st.other.trim()){
+    if(st.selected.size){
+      st.selected.clear();
+      refreshIxQuestionDom(qIdx, q, st);
+    }
+  }
+  updateIxStepTabBadge(qIdx);
+};
+
+window.onIxFreeInput = function(qIdx, val){
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ix.kind !== 'question') return;
+  const q = (ix.questions || [])[qIdx];
+  if(!q) return;
+  const qid = String(q.id || ('q_' + qIdx));
+  const draft = getOrCreateIxDraft(ix);
+  const st = draft.qStates[qid];
+  if(st) st.free = String(val || '');
+  updateIxStepTabBadge(qIdx);
+};
+
+function setIxFootBusy(busy, activeBtn, busyText){
+  ixSubmitting = !!busy;
+  const foot = $('ix-foot');
+  if(!foot) return;
+  foot.querySelectorAll('button').forEach(b => { b.disabled = !!busy; });
+  if(activeBtn){
+    if(busy){
+      activeBtn.dataset.origTxt = activeBtn.textContent;
+      activeBtn.textContent = busyText || '提交中…';
+    } else if(activeBtn.dataset.origTxt){
+      activeBtn.textContent = activeBtn.dataset.origTxt;
+    }
+  }
+}
+
+async function sendIxResponse(ix, payload, activeBtn, okToast){
+  if(ixSubmitting || !ix || !ix.id) return;
+  setIxFootBusy(true, activeBtn, '提交中…');
+  try{
+    const res = await callApi('POST', 'api/interactions/' + encodeURIComponent(ix.id) + '/respond', payload);
+    state.pendingInteractions = state.pendingInteractions.filter(x => x.id !== ix.id);
+    ixDrafts.delete(ix.id);
+    ixCollapsedIds.delete(ix.id);
+    if(ixActiveId === ix.id){
+      ixActiveId = '';
+      $('ix-mask').classList.remove('show');
+    }
+    ixSubmitting = false;
+    if(res && res.already_resolved && res.resolved_by === 'desktop'){
+      B.showToast('该询问已在电脑端处理');
+    } else if(okToast){
+      B.showToast(okToast);
+    }
+    syncInteractionUi({autoOpen: true});
+    if(state.activeConvId){
+      setTimeout(() => refreshActiveConversationSilent(), 250);
+    }
+  }catch(e){
+    setIxFootBusy(false, activeBtn);
+    if(e && (e.status === 404 || e.code === 'NOT_FOUND')){
+      state.pendingInteractions = state.pendingInteractions.filter(x => x.id !== ix.id);
+      ixDrafts.delete(ix.id);
+      ixCollapsedIds.delete(ix.id);
+      if(ixActiveId === ix.id){
+        ixActiveId = '';
+        $('ix-mask').classList.remove('show');
+      }
+      B.showToast('该确认弹窗已结束');
+      syncInteractionUi({autoOpen: true});
+    } else {
+      B.showToast('提交失败，请重试: ' + (e ? e.message : '网络异常'));
+    }
+  }
+}
+
+window.onIxSubmitQuestion = function(){
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ix.kind !== 'question' || ixSubmitting) return;
+  const draft = getOrCreateIxDraft(ix);
+  const qs = Array.isArray(ix.questions) ? ix.questions : [];
+  const answersById = {};
+  const answersByQ = {};
+  let hasAny = false;
+  qs.forEach((q, qIdx) => {
+    const qid = String(q.id || ('q_' + qIdx));
+    const hdr = String(q.header || '').trim();
+    const qText = String(q.question || hdr || '请提供你的回答').trim();
+    const opts = Array.isArray(q.options) ? q.options.filter(o => o && o.label) : [];
+    const st = (draft && draft.qStates[qid]) || {selected: new Set(), other: '', free: ''};
+    const vals = [];
+    if(opts.length){
+      for(const opt of opts){
+        const lbl = String(opt.label || '').trim();
+        if(st.selected.has(lbl)) vals.push(lbl);
+      }
+      const otherTxt = String(st.other || '').trim();
+      if(otherTxt) vals.push(otherTxt);
+    } else {
+      const freeTxt = String(st.free || '').trim();
+      if(freeTxt) vals.push(freeTxt);
+    }
+    if(vals.length) hasAny = true;
+    answersById[qid] = vals;
+    answersByQ[qText] = vals.join(', ');
+  });
+  if(!hasAny){
+    B.showToast('请至少选择或填写一项回答');
+    return;
+  }
+  haptic();
+  sendIxResponse(ix, {cancelled: false, answers: answersById, by_question: answersByQ}, $('btn-ix-submit'), '已提交回答');
+};
+
+window.onIxPickApproval = function(encOptId, btnEl){
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ixSubmitting) return;
+  const optId = decodeURIComponent(encOptId || '');
+  const opts = Array.isArray(ix.options) ? ix.options : [];
+  const opt = opts.find(o => o && String(o.id || '') === optId) || {id: optId, kind: 'deny', label: ''};
+  haptic();
+  const toastTxt = opt.kind === 'deny' || opt.kind === 'cancel' ? `已选择：${opt.label || '拒绝'}` : `已确认：${opt.label || '允许'}`;
+  sendIxResponse(ix, {
+    cancelled: false,
+    option_id: String(opt.id || ''),
+    kind: String(opt.kind || 'deny'),
+    label: String(opt.label || ''),
+  }, btnEl, toastTxt);
+};
+
+window.onIxCancel = function(){
+  const ix = state.pendingInteractions.find(x => x.id === ixActiveId);
+  if(!ix || ixSubmitting) return;
+  haptic();
+  sendIxResponse(ix, {cancelled: true, answers: {}, by_question: {}}, $('btn-ix-cancel'), '已取消回答');
+};
 
 function openFileActionSheet(path, name, isImg){
   const fname = name || baseName(path) || '文件';
@@ -2630,7 +4107,8 @@ function renderMessages(scrollBottom){
       else fileAtts.push(a);
     }
     const isErr = m.status === 'error';
-    const bodyHtml = isErr
+    const useInlineTl = !isUser && hasInlineTimeline(m);
+    const bodyHtml = (isErr && !useInlineTl)
       ? `<div id="mbody_${escHtml(m.id)}" style="white-space:pre-wrap">${escHtml(m.content)}</div>`
       : `<div id="mbody_${escHtml(m.id)}" class="md">${renderMessageBodyInner(m, images)}</div>`;
 
@@ -2646,11 +4124,11 @@ function renderMessages(scrollBottom){
       }).join('') + '</div>';
     }
 
-    const hasTools = m.tool_events && m.tool_events.length > 0;
+    const hasTools = !useInlineTl && m.tool_events && m.tool_events.length > 0;
     const lastTool = hasTools ? m.tool_events[m.tool_events.length - 1] : '';
     const toolSuf = hasTools && m.tool_events.length > 1 ? `（共 ${m.tool_events.length} 步）` : '';
     const isOpen = expandedTools.has(m.id);
-    const toolHtml = !isUser
+    const toolHtml = (!isUser && !useInlineTl)
       ? `<div id="mtool_${escHtml(m.id)}" class="tool-pill ${hasTools?'':'hidden'}" onclick="toggleToolDetail('${escHtml(m.id)}')"><span>⚙ ${escHtml(lastTool)}${toolSuf}</span></div>` +
         (hasTools ? `<div id="mdetail_${escHtml(m.id)}" class="tool-detail ${isOpen?'':'hidden'}">${m.tool_events.map((ev,k)=>`<div>${k+1}. ${escHtml(ev)}</div>`).join('')}</div>` : '')
       : '';
@@ -2912,7 +4390,7 @@ window.createNewConv = async function(projId){
 };
 
 let mChipLpFired = false;
-let empCfgState = { empId: '', model: '', effort: '', levels: [] };
+let empCfgState = { empId: '', model: '', effort: '', levels: [], speed: null };
 
 const SHORT_EFF_LABELS = {
   '': '默认',
@@ -2923,6 +4401,7 @@ const SHORT_EFF_LABELS = {
   xhigh: '超高',
   max: '极限',
   ultra: '极致',
+  persistent: '持续',
   standard: '标准',
   reasoner: '深度',
 };
@@ -2949,10 +4428,32 @@ function updateEmpCfgHeaderPreview(emp){
   const effModel = empCfgState.model || emp.default_model || emp.model || '本机默认';
   const effLv = empCfgState.effort || emp.default_effort || '';
   const effPart = effLv ? ` · ${SHORT_EFF_LABELS[effLv] || effLv}` : '';
-  $('ec-sub').textContent = `生效配置：${effModel}${effPart}`;
+  const fast = emp.engine === 'codex' && (empCfgState.speed ?? emp.codex_speed) === 'fast';
+  $('ec-sub').textContent = `${effModel}${effPart}${fast ? ' · Fast' : ''}`;
+}
+
+function renderEmpCfgSpeed(emp){
+  $('emp-cfg-box').classList.toggle('codex', emp.engine === 'codex');
+  $('ec-speed').hidden = emp.engine !== 'codex';
+  if(emp.engine !== 'codex') return;
+  const ready = typeof emp.codex_speed === 'string';
+  const model = empCfgState.model || emp.default_model;
+  const supported = (emp.model_fast_support || {})[model] !== false;
+  // A null draft follows desktop changes while the sheet is open.
+  if(!supported && (empCfgState.speed ?? emp.codex_speed) === 'fast') empCfgState.speed = 'default';
+  const selected = empCfgState.speed ?? emp.codex_speed;
+  $('ec-speed-hint').textContent = !ready ? '请更新并重启电脑端' :
+    !supported ? '当前模型不支持 Fast' : 'Fast 会消耗更多额度';
+  for(const btn of $('ec-speed-options').children){
+    const on = selected === btn.dataset.speed;
+    btn.disabled = !ready || (!supported && btn.dataset.speed === 'fast');
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', String(on));
+  }
 }
 
 function renderEmpCfgModels(emp){
+  renderEmpCfgSpeed(emp);
   const box = $('ec-models');
   const defM = emp.default_model || '';
   const items = [{val: '', label: defM ? `本机默认 (${defM})` : '跟随本机默认'}];
@@ -3014,6 +4515,8 @@ window.openEmpQuickSheet = function(empId){
     empId: emp.id,
     model: typeof emp.configured_model === 'string' ? emp.configured_model : '',
     effort: typeof emp.configured_effort === 'string' ? emp.configured_effort : '',
+    modelOrEffortEdited: false,
+    speed: null,
     levels: [],
   };
   const avEl = $('ec-av');
@@ -3025,6 +4528,7 @@ window.openEmpQuickSheet = function(empId){
     avEl.textContent = emp.initials || 'AI';
   }
   $('ec-name').textContent = emp.name;
+  $('ec-quota').hidden = !['codex', 'antigravity'].includes(emp.engine);
   $('ec-tag').textContent = emp.short || 'AI';
   renderEmpCfgModels(emp);
   renderEmpCfgSlider(emp);
@@ -3032,6 +4536,67 @@ window.openEmpQuickSheet = function(empId){
   // If models list was missing (e.g. stale disk cache from before PC restart), auto-sync live from PC!
   if(!Array.isArray(emp.models) || !emp.models.length){
     refreshEmpCfgCatalog();
+  }
+};
+
+let quotaRequest = 0;
+function renderQuotaWindows(rows){
+  const host = $('quota-windows');
+  host.replaceChildren();
+  let group = null;
+  for(const row of rows){
+    if(group !== row.group){
+      group = row.group;
+      const heading = document.createElement('h3');
+      heading.textContent = group;
+      host.append(heading);
+    }
+    const section = document.createElement('div');
+    section.className = 'quota-window';
+    const caption = document.createElement('div');
+    caption.className = 'quota-caption';
+    caption.textContent = row.window;
+    const reset = document.createElement('small');
+    reset.textContent = row.reset;
+    const value = document.createElement('strong');
+    value.textContent = row.remaining;
+    caption.append(reset, value);
+    section.append(caption);
+    if(Number.isFinite(row.percent)){
+      const bar = document.createElement('progress');
+      bar.max = 100;
+      bar.value = row.percent;
+      bar.setAttribute('aria-label', group + ' ' + row.window + '剩余额度');
+      if(row.percent <= 25) bar.style.setProperty('--quota-color', row.percent <= 10 ? '#C74036' : '#BC761D');
+      section.append(bar);
+    }
+    host.append(section);
+  }
+}
+
+window.openEmpQuota = async function(){
+  const emp = state.employees.find(e => e.id === empCfgState.empId);
+  if(!emp || !['codex', 'antigravity'].includes(emp.engine)) return;
+  const request = ++quotaRequest;
+  const dialog = $('quota-dialog');
+  $('quota-title').textContent = emp.name + ' · 剩余额度';
+  $('quota-result').textContent = '正在查询账号额度…';
+  renderQuotaWindows([]);
+  $('quota-refresh').disabled = true;
+  if(!dialog.open) dialog.showModal();
+  try{
+    const res = await callApi('POST', 'api/employees/' + encodeURIComponent(emp.id) + '/quota');
+    if(request !== quotaRequest) return;
+    if(Array.isArray(res.windows) && res.windows.length){
+      $('quota-result').textContent = res.source;
+      renderQuotaWindows(res.windows);
+    }else{
+      $('quota-result').textContent = res.text || res.error || '未收到额度数据';
+    }
+  }catch(e){
+    if(request === quotaRequest) $('quota-result').textContent = e.message || '额度查询失败';
+  }finally{
+    if(request === quotaRequest) $('quota-refresh').disabled = false;
   }
 };
 
@@ -3070,6 +4635,7 @@ window.pickEmpCfgModel = function(encVal){
   const emp = state.employees.find(e => e.id === empCfgState.empId);
   if(!emp) return;
   empCfgState.model = decodeURIComponent(encVal || '');
+  empCfgState.modelOrEffortEdited = true;
   haptic();
   renderEmpCfgModels(emp);
   renderEmpCfgSlider(emp);
@@ -3080,6 +4646,7 @@ window.pickEmpCfgEffortIdx = function(idx){
   if(!emp || !empCfgState.levels.length) return;
   const i = Math.max(0, Math.min(empCfgState.levels.length - 1, Number(idx) || 0));
   empCfgState.effort = empCfgState.levels[i] || '';
+  empCfgState.modelOrEffortEdited = true;
   haptic();
   renderEmpCfgSlider(emp);
 };
@@ -3091,10 +4658,14 @@ async function applyEmpCfgSheet(){
   btn.disabled = true;
   btn.textContent = '保存中…';
   try{
-    const res = await callApi('POST', 'api/employees/' + encodeURIComponent(emp.id) + '/config', {
-      model: empCfgState.model,
-      effort: empCfgState.effort,
-    });
+    const payload = {};
+    const speedEdited = emp.engine === 'codex' && typeof emp.codex_speed === 'string' && empCfgState.speed !== null;
+    if(!speedEdited || empCfgState.modelOrEffortEdited){
+      payload.model = empCfgState.model;
+      payload.effort = empCfgState.effort;
+    }
+    if(speedEdited) payload.codex_speed = empCfgState.speed;
+    const res = await callApi('POST', 'api/employees/' + encodeURIComponent(emp.id) + '/config', payload);
     if(res && res.ok && res.employee){
       const idx = state.employees.findIndex(x => x.id === res.employee.id);
       if(idx >= 0) state.employees[idx] = Object.assign({}, state.employees[idx], res.employee);
@@ -3106,7 +4677,8 @@ async function applyEmpCfgSheet(){
       renderMentionBar();
       closeEmpQuickSheet();
       const effS = res.employee.effort ? ` · ${SHORT_EFF_LABELS[res.employee.effort] || res.employee.effort}` : '';
-      B.showToast(`已切换 ${res.employee.name}：${res.employee.model}${effS}`);
+      const speedS = res.employee.codex_speed === 'fast' ? ' · Fast' : '';
+      B.showToast(`已切换 ${res.employee.name}：${res.employee.model}${effS}${speedS}`);
     } else {
       B.showToast('切换失败: ' + ((res && res.error) || '请稍后重试'));
     }
@@ -3126,7 +4698,8 @@ function renderMentionBar(){
     const ico = e.avatar
       ? `<img class="m-av" src="${e.avatar}" alt="">`
       : `<span class="m-dot" style="background:${e.available ? e.color : '#CBD5E1'}"></span>`;
-    const effTag = e.effort ? `<span class="m-eff">${escHtml(SHORT_EFF_LABELS[e.effort] || e.effort)}</span>` : '';
+    const labels = [SHORT_EFF_LABELS[e.effort] || e.effort, e.codex_speed === 'fast' ? 'Fast' : ''].filter(Boolean);
+    const effTag = labels.length ? `<span class="m-eff">${escHtml(labels.join(' · '))}</span>` : '';
     return `<button class="m-chip ${on?'on':''}" data-emp-id="${escHtml(e.id)}" onclick="if(mChipLpFired){mChipLpFired=false;return;}toggleMention('${escHtml(e.name)}')">${ico}<span>@${escHtml(e.name)}</span>${effTag}</button>`;
   }).join('');
 }
@@ -3547,12 +5120,23 @@ $('btn-voice-stop-modal').onclick = () => {
 $('ec-eff-slider').addEventListener('input', e => {
   pickEmpCfgEffortIdx(Number(e.target.value));
 });
+$('ec-speed-options').onclick = e => {
+  const btn = e.target.closest('button[data-speed]');
+  const emp = state.employees.find(e => e.id === empCfgState.empId);
+  if(!btn || btn.disabled || !emp || emp.engine !== 'codex') return;
+  haptic();
+  empCfgState.speed = btn.dataset.speed;
+  renderEmpCfgSpeed(emp);
+  updateEmpCfgHeaderPreview(emp);
+};
 $('btn-ec-reset').onclick = () => {
   const emp = state.employees.find(e => e.id === empCfgState.empId);
   if(!emp) return;
   haptic();
   empCfgState.model = '';
   empCfgState.effort = '';
+  empCfgState.modelOrEffortEdited = true;
+  empCfgState.speed = '';
   renderEmpCfgModels(emp);
   renderEmpCfgSlider(emp);
 };

@@ -8,6 +8,7 @@ venv/
 
 # Runtime data & local workspaces (never commit personal chats/files)
 data/
+_attachments/
 _mobile_uploads/
 *.db
 *.db-shm

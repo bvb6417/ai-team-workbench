@@ -1,6 +1,9 @@
 """Main WeChat-style AI Team Workbench with Project -> Conversation tree, unified AI Team config, and Software Settings."""
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import Future
+from dataclasses import dataclass, field
 from datetime import datetime
 import os
 from pathlib import Path
@@ -8,12 +11,16 @@ import queue
 import re
 import sys
 import threading
+import time
+from typing import Any, Callable
+import uuid
 from tkwebui import (
     PALETTE,
     Badge,
     Card,
     Dialogs,
     Dropdown,
+    Modal,
     PlaceholderEntry,
     ScrollArea,
     SectionCard,
@@ -30,9 +37,13 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 
 from .engines import (
+    CancelToken,
     EFFORT_LABELS,
     DetectionResult,
+    InteractionRequest,
+    InteractionResponse,
     LocalEngineProfile,
+    apply_timeline_event,
     detect_all_engines,
     detect_all_local_profiles,
     detect_antigravity_vbs_proxy,
@@ -57,6 +68,7 @@ from .models import (
     short_time,
 )
 from .orchestrator import GroupOrchestrator, UIEvent
+from .quota import QuotaReport, QuotaWindow, query_quota
 from .paths import (
     get_app_dir,
     get_app_icon_ico,
@@ -70,13 +82,15 @@ from .paths import (
 from .remote_server import MobileRemoteBridge, PendingPairRequest
 from .remote_tunnel import find_cloudflared
 from .storage import WorkspaceStore
-from .ui_chat_area import ChatMessageArea, open_path_default
+from .ui_chat_area import ChatMessageArea, lock_child_redraw, open_path_default
 from .ui_dialogs import (
     EmployeeEditorDialog,
     ExternalSessionsDialog,
     ImagePreviewDialog,
     MentionPopup,
     NewProjectDialog,
+    ToolApprovalDialog,
+    UserQuestionDialog,
 )
 from .ui_icons import make_avatar, make_qr_photo, vector_icon
 from .ui_project_tree import TREE_BG, ConversationNode, ProjectNode, ProjectTreeCanvas
@@ -88,6 +102,20 @@ WECHAT_GREEN = "#07C160"
 WECHAT_GREEN_HOVER = "#06AD56"
 SIDEBAR_W = 268
 
+
+@dataclass
+class _PendingInteraction:
+    interaction_id: str
+    conv_id: str
+    req: InteractionRequest
+    cancel_token: CancelToken
+    done_ev: threading.Event
+    result_box: list[InteractionResponse | None]
+    created_at: float = field(default_factory=time.time)
+    serialized: dict[str, Any] = field(default_factory=dict)
+    dlg: tk.Misc | None = None
+    resolved: bool = False
+
 PERM_LABELS = {
     "default": "默认确认",
     "accept_edit": "自动应用编辑",
@@ -95,6 +123,7 @@ PERM_LABELS = {
     "full_auto": "全自动免确认",
 }
 PERM_REV = {v: k for k, v in PERM_LABELS.items()}
+CODEX_SPEEDS = {"": "跟随设置", "default": "标准", "fast": "加速 Fast"}
 
 
 class AITeamChatApp:
@@ -126,7 +155,17 @@ class AITeamChatApp:
         self.store = WorkspaceStore()
         self.events: "queue.Queue[UIEvent]" = queue.Queue()
         self._ui_calls: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._quota_jobs: dict[str, tuple[CancelToken, Future[QuotaReport]]] = {}
+        self._quota_view: tuple[str, ttk.Frame] | None = None
+        self._quota_labels = {k: tk.StringVar(root) for k in ("codex", "antigravity")}
+        self._quota_actions = {k: tk.StringVar(root, "查询额度") for k in self._quota_labels}
         self.orchestrator = GroupOrchestrator(self.events)
+        self._interactions_lock = threading.Lock()
+        self._pending_interactions: OrderedDict[str, _PendingInteraction] = OrderedDict()
+        self._resolved_interactions: OrderedDict[str, str] = OrderedDict()
+        self._interaction_queue: list[_PendingInteraction] = []
+        self._active_interaction: _PendingInteraction | None = None
+        self.orchestrator.set_interaction_handler(self._handle_engine_interaction)
         self._remote_tunnel_busy = False
         self._remote_qr_photo: tk.PhotoImage | None = None
         self._mobile_avatar_cache: dict[tuple[str, int], str] = {}
@@ -146,11 +185,15 @@ class AITeamChatApp:
             get_external_list=self._remote_get_external_list,
             on_open_external=self._remote_open_external,
             on_update_employee=self._remote_update_employee,
+            on_query_quota=self._remote_query_quota,
+            get_pending_interactions=self._remote_get_pending_interactions,
+            on_respond_interaction=self._remote_respond_interaction,
             get_proxy_url=lambda: self.store.settings.proxy_url,
             prefix=self.store.settings.remote_prefix,
             port=self.store.settings.remote_port or 18765,
         )
         self.remote_bridge.sync_trusted_devices_cache(self.store.trusted_devices)
+        self.remote_bridge.tunnel.set_on_state_change(self._on_remote_tunnel_state_change)
         if self.store.settings.remote_prefix != self.remote_bridge.prefix:
             self.store.settings.remote_prefix = self.remote_bridge.prefix
             self.store.save_settings()
@@ -286,6 +329,7 @@ class AITeamChatApp:
             if want_cols != self._emp_grid_cols:
                 self._render_employees_page(force=True)
 
+        self._clamp_composer_height()
         self._force_clean_redraw()
 
     def _shortcut_new_conversation(self, _event=None) -> str:
@@ -724,6 +768,7 @@ class AITeamChatApp:
         self.chat_area = ChatMessageArea(
             self.chat_col,
             on_mention_employee=self._insert_mention_text,
+            on_employee_menu=self._open_employee_quick_switcher,
             on_copy_text=self._copy_to_clipboard,
             on_retry_message=self._retry_message,
             on_open_image=self._open_image_preview,
@@ -732,13 +777,155 @@ class AITeamChatApp:
         )
         self.chat_area.pack(fill="both", expand=True)
 
-        tk.Frame(self.chat_col, bg=DIVIDER, height=1).pack(fill="x")
         self.queue_strip = tk.Frame(self.chat_col, bg="#F6FAF7", borderwidth=0, highlightthickness=0)
+        self._build_composer_splitter()
         self._build_composer()
         return page
 
+    def _build_composer_splitter(self) -> None:
+        """Sleek interactive drag handle above the composer using a crisp ghost-free guide line + atomic commit."""
+        self.composer_splitter = tk.Frame(
+            self.chat_col,
+            bg=PALETTE["bg"],
+            height=self.px(7),
+            cursor="sb_v_double_arrow",
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self.composer_splitter.pack(fill="x")
+        self.composer_splitter.pack_propagate(False)
+
+        self._splitter_line = tk.Frame(self.composer_splitter, bg=DIVIDER, height=1)
+        self._splitter_line.pack(fill="x", side="top")
+
+        self._splitter_grip = tk.Frame(
+            self.composer_splitter,
+            bg="#D6DCE5",
+            width=self.px(36),
+            height=self.px(3),
+            cursor="sb_v_double_arrow",
+        )
+        self._splitter_grip.place(relx=0.5, rely=0.62, anchor="center")
+
+        self._drag_guide = tk.Frame(
+            self.chat_col,
+            bg=WECHAT_GREEN,
+            height=self.px(2),
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        self._composer_drag: tuple[int, int, int, int] | None = None
+        self._composer_target_h: int | None = None
+
+        def _hover(on: bool) -> None:
+            if self._composer_drag is not None and not on:
+                return
+            self._splitter_grip.configure(bg=WECHAT_GREEN if on else "#D6DCE5")
+            self._splitter_line.configure(bg="#B7DEC8" if on else DIVIDER)
+
+        def _hide_guide() -> None:
+            try:
+                self._drag_guide.place_forget()
+            except tk.TclError:
+                pass
+
+        def _commit_height(new_h: int, *, save: bool = True) -> None:
+            cur_h = self.composer.winfo_height() or self.composer.winfo_reqheight() or self.px(168)
+            if abs(new_h - cur_h) >= 1:
+                lock_child_redraw(self.chat_col, True)
+                try:
+                    self.composer.configure(height=new_h)
+                    self.chat_col.update_idletasks()
+                    self.chat_area.sync_viewport_now()
+                    self.chat_col.update_idletasks()
+                finally:
+                    lock_child_redraw(self.chat_col, False)
+            if save:
+                logical_h = max(116, min(520, int(round(new_h / max(0.5, self.scale)))))
+                if logical_h != self.store.settings.composer_height:
+                    self.store.settings.composer_height = logical_h
+                    self.store.save_settings()
+
+        def _cancel_drag(_ev=None) -> str | None:
+            if self._composer_drag is None:
+                return None
+            self._composer_drag = None
+            self._composer_target_h = None
+            _hide_guide()
+            _hover(False)
+            return "break"
+
+        def _press(ev) -> str:
+            cur_h = self.composer.winfo_height() or self.composer.winfo_reqheight() or self.px(168)
+            col_h = self.chat_col.winfo_height() or self.px(620)
+            split_h = self.composer_splitter.winfo_height() or self.px(7)
+            self._composer_drag = (ev.y_root, cur_h, col_h, split_h)
+            self._composer_target_h = cur_h
+            _hover(True)
+            guide_y = max(self.px(32), col_h - cur_h - split_h)
+            self._drag_guide.place(x=0, y=guide_y, relwidth=1.0, height=self.px(2))
+            self._drag_guide.lift()
+            return "break"
+
+        def _motion(ev) -> str | None:
+            if self._composer_drag is None:
+                return None
+            start_y, start_h, col_h, split_h = self._composer_drag
+            min_h = self.px(116)
+            max_h = max(self.px(240), int(col_h * 0.62))
+            new_h = max(min_h, min(max_h, start_h + (start_y - ev.y_root)))
+            if new_h != self._composer_target_h:
+                self._composer_target_h = new_h
+                guide_y = max(self.px(32), col_h - new_h - split_h)
+                self._drag_guide.place_configure(y=guide_y)
+            return "break"
+
+        def _release(_ev) -> str | None:
+            if self._composer_drag is None:
+                return None
+            self._composer_drag = None
+            _hide_guide()
+            _hover(False)
+            new_h = self._composer_target_h
+            self._composer_target_h = None
+            if new_h is not None:
+                _commit_height(new_h, save=True)
+            return "break"
+
+        def _reset(_ev) -> str:
+            self._composer_drag = None
+            self._composer_target_h = None
+            _hide_guide()
+            _hover(False)
+            _commit_height(self.px(168), save=True)
+            return "break"
+
+        for w in (self.composer_splitter, self._splitter_line, self._splitter_grip):
+            w.bind("<Enter>", lambda _e: _hover(True))
+            w.bind("<Leave>", lambda _e: _hover(False))
+            w.bind("<ButtonPress-1>", _press)
+            w.bind("<B1-Motion>", _motion)
+            w.bind("<ButtonRelease-1>", _release)
+            w.bind("<Double-Button-1>", _reset)
+        self.root.bind("<Escape>", _cancel_drag, add="+")
+        Tooltip(self.composer_splitter, "上下拖动调节输入框高度（Esc 取消 · 双击恢复默认）")
+
+    def _clamp_composer_height(self) -> None:
+        if not hasattr(self, "composer") or not hasattr(self, "chat_col"):
+            return
+        col_h = self.chat_col.winfo_height()
+        if col_h < self.px(240):
+            return
+        min_h = self.px(116)
+        max_h = max(self.px(220), int(col_h * 0.62))
+        cur_h = self.composer.winfo_height() or self.composer.winfo_reqheight() or self.px(168)
+        clamped = max(min_h, min(max_h, cur_h))
+        if abs(clamped - cur_h) > 2:
+            self.composer.configure(height=clamped)
+
     def _build_composer(self) -> None:
-        self.composer = tk.Frame(self.chat_col, bg=PALETTE["bg"], height=self.px(168), borderwidth=0, highlightthickness=0)
+        saved_h = max(116, min(520, int(getattr(self.store.settings, "composer_height", 168) or 168)))
+        self.composer = tk.Frame(self.chat_col, bg=PALETTE["bg"], height=self.px(saved_h), borderwidth=0, highlightthickness=0)
         self.composer.pack(fill="x")
         self.composer.pack_propagate(False)
 
@@ -870,7 +1057,10 @@ class AITeamChatApp:
             selectforeground=PALETTE["fg"],
             undo=True,
         )
-        self.input_text.pack(fill="both", expand=True)
+        self.input_scroll = ttk.Scrollbar(input_wrap, orient="vertical", command=self.input_text.yview)
+        self.input_scroll._tkwebui_auto_hide = False
+        self.input_text.configure(yscrollcommand=self._on_input_yscroll)
+        self.input_text.pack(side="left", fill="both", expand=True)
 
         self.input_hint = tk.Label(
             input_wrap,
@@ -898,7 +1088,7 @@ class AITeamChatApp:
         proj, _ = self._active_pair()
         members = self._get_active_members(proj) if proj else [e for e in self.store.employees if e.enabled]
         sig = tuple(
-            (e.id, e.name, e.initials, e.color, e.engine, e.avatar_path, *self._effective_model_and_effort(e))
+            (e.id, e.name, e.initials, e.color, e.engine, e.avatar_path, e.codex_speed, *self._effective_model_and_effort(e))
             for e in members[:6]
         )
         if not force and sig == self._quick_sig:
@@ -925,6 +1115,8 @@ class AITeamChatApp:
             )
             holder.pack(side="left", padx=self.px(1))
             lbl = tk.Label(holder, image=photo, bg=PALETTE["bg"], borderwidth=0, cursor="hand2")
+            if emp.engine == "codex" and emp.codex_speed == "fast":
+                lbl.configure(text=" Fast", compound="left", fg="#067A3D", font=("Microsoft YaHei UI", 8, "bold"))
             lbl.pack()
             self._quick_holders[emp.id] = (holder, lbl)
             for w in (holder, lbl):
@@ -934,7 +1126,11 @@ class AITeamChatApp:
                 w.bind("<Leave>", lambda _e, e_id=emp.id: self._hover_quick_mention(e_id, False))
             m_name, eff = self._effective_model_and_effort(emp)
             tip_sub = f"{m_name} · {format_effort_label(eff)}" if eff else m_name
-            Tooltip(lbl, f"左键 @{emp.name} · 右键快捷切换模型与思考强度\n当前：{tip_sub}")
+            if emp.engine == "codex":
+                tip_sub += f" · {CODEX_SPEEDS[emp.codex_speed]}"
+                Tooltip(lbl, f"左键 @{emp.name} · 右键切换模型、思考强度和速度\n{tip_sub}")
+            else:
+                Tooltip(lbl, f"左键 @{emp.name} · 右键快捷切换模型与思考强度\n当前：{tip_sub}")
         self._sync_quick_mention_highlights()
 
     def _hover_quick_mention(self, emp_id: str, entering: bool) -> None:
@@ -983,6 +1179,7 @@ class AITeamChatApp:
                 e.avatar_path,
                 e.enabled,
                 e.id in proj.muted_members,
+                e.codex_speed,
                 *self._effective_model_and_effort(e),
                 bool(self.detections.get(e.engine) and self.detections[e.engine].available),
                 bool(self.detections.get(e.engine) and self.detections[e.engine].app_detected),
@@ -1024,14 +1221,16 @@ class AITeamChatApp:
         Tooltip(btn_add_dir, "为此项目添加更多文件夹")
 
         for idx, folder in enumerate(proj.all_workdirs):
-            f_row = tk.Frame(pad, bg="#F5F6F8", padx=px(7), pady=px(5))
+            dir_ok = bool(folder and os.path.isdir(folder))
+            row_bg = "#F5F6F8" if dir_ok else "#FFFBEB"
+            f_row = tk.Frame(pad, bg=row_bg, padx=px(7), pady=px(5))
             f_row.pack(fill="x", pady=(0, px(4)))
-            tag = "主" if idx == 0 else f"+{idx}"
+            tag = ("主" if idx == 0 else f"+{idx}") if dir_ok else "缺失"
             tk.Label(
                 f_row,
                 text=tag,
-                bg="#E4F6EC" if idx == 0 else "#E7EBF0",
-                fg="#068A45" if idx == 0 else "#4B5563",
+                bg=("#E4F6EC" if idx == 0 else "#E7EBF0") if dir_ok else "#FEF3C7",
+                fg=("#068A45" if idx == 0 else "#4B5563") if dir_ok else "#B45309",
                 font=("Microsoft YaHei UI", 7, "bold"),
                 padx=px(4),
             ).pack(side="left", padx=(0, px(6)))
@@ -1039,20 +1238,26 @@ class AITeamChatApp:
             lbl = tk.Label(
                 f_row,
                 text=fname,
-                bg="#F5F6F8",
-                fg="#374151",
+                bg=row_bg,
+                fg="#374151" if dir_ok else "#B45309",
                 font=("Microsoft YaHei UI", 8),
                 anchor="w",
                 cursor="hand2",
             )
             lbl.pack(side="left", fill="x", expand=True)
-            lbl.bind("<Button-1>", lambda _e, p=folder: open_path_default(p))
-            Tooltip(lbl, f"{folder}\n点击打开文件夹")
+            if dir_ok:
+                lbl.bind("<Button-1>", lambda _e, p=folder: open_path_default(p))
+                Tooltip(lbl, f"{folder}\n点击打开文件夹")
+            elif idx == 0:
+                lbl.bind("<Button-1>", lambda _e, p_obj=proj: self._ensure_project_workdir(p_obj))
+                Tooltip(lbl, f"{folder}\n目录不存在或不可用，点击重新选择工作目录")
+            else:
+                Tooltip(lbl, f"{folder}\n附加目录不存在或不可用")
             if idx > 0:
                 rm = tk.Label(
                     f_row,
                     text="×",
-                    bg="#F5F6F8",
+                    bg=row_bg,
                     fg="#9AA2AE",
                     font=("Microsoft YaHei UI", 9, "bold"),
                     cursor="hand2",
@@ -1140,7 +1345,7 @@ class AITeamChatApp:
             name_line.pack(fill="x")
             nl = tk.Label(
                 name_line,
-                text=emp.name,
+                text=f"{emp.name} · Fast" if emp.engine == "codex" and emp.codex_speed == "fast" else emp.name,
                 bg="#F8F9FB",
                 fg=PALETTE["disabled"] if muted else PALETTE["fg"],
                 font=("Microsoft YaHei UI", 9, "bold"),
@@ -1182,7 +1387,8 @@ class AITeamChatApp:
                 sub_lbl.bind("<Button-1>", lambda ev, e_id=emp.id: self._open_employee_quick_switcher(e_id, ev.x_root, ev.y_root))
                 sub_lbl.bind("<Enter>", lambda _e, w=sub_lbl: w.configure(fg="#087DFF"))
                 sub_lbl.bind("<Leave>", lambda _e, w=sub_lbl: w.configure(fg=PALETTE["muted"]))
-                Tooltip(sub_lbl, f"点击快捷切换 {emp.name} 的模型与思考强度")
+                fields = "模型、思考强度和速度" if emp.engine == "codex" else "模型与思考强度"
+                Tooltip(sub_lbl, f"点击快捷切换 {emp.name} 的{fields}")
                 for rw in (row, av_lbl, nl, mid):
                     rw.bind("<Button-3>", lambda ev, e_id=emp.id: self._open_employee_quick_switcher(e_id, ev.x_root, ev.y_root))
 
@@ -1336,11 +1542,14 @@ class AITeamChatApp:
         if self.store.settings.simulation_mode:
             Badge(top_line, text="模拟模式", kind="info").pack(side="left", padx=(px(6), 0))
         elif det and det.available:
-            ok_lbl = (
-                "dsh CLI 就绪"
-                if eng == "deepseek"
-                else ("Codex App 就绪" if det.source_label == "Codex App" else "CLI 就绪")
-            )
+            if eng == "deepseek":
+                ok_lbl = "dsh CLI 就绪"
+            elif det.source_label == "Codex App":
+                ok_lbl = "Codex App 就绪"
+            elif eng == "claude" and det.backend == "interactive":
+                ok_lbl = "交互模式就绪"
+            else:
+                ok_lbl = "CLI 就绪"
             Badge(top_line, text=ok_lbl, kind="success").pack(side="left", padx=(px(6), 0))
         elif det and det.app_detected:
             Badge(top_line, text="已识别 App · 缺 agy", kind="warning").pack(side="left", padx=(px(6), 0))
@@ -1365,6 +1574,12 @@ class AITeamChatApp:
             Tooltip(sub_lbl, f"{det.note}\n{det.path}".strip())
 
         ttk.Separator(card).pack(fill="x", pady=(0, px(10)))
+
+        if eng in self._quota_labels:
+            quota_row = ttk.Frame(card)
+            quota_row.pack(fill="x", pady=(0, px(10)))
+            ttk.Button(quota_row, text="查询额度",
+                       command=lambda: self._open_quota_dialog(emp)).pack(side="right")
 
         # 2. Model & Reasoning Effort Dropdowns (auto-populated from local CLI config!)
         if eng != "custom":
@@ -1415,24 +1630,25 @@ class AITeamChatApp:
             ).pack(side="right")
             return
 
-        # CLI engines (Antigravity / Codex / Claude / DeepSeek Harness): Permission + Backend (AGY) + Executable Path
+        # CLI engines (Antigravity / Codex / Claude / DeepSeek Harness): Permission + Backend/Mode + Executable Path
         opt_grid = ttk.Frame(card)
         opt_grid.pack(fill="x", pady=(0, px(8)))
         opt_grid.columnconfigure(0, weight=1)
-        if eng == "antigravity":
+        has_second_col = eng in ("antigravity", "claude")
+        if has_second_col:
             opt_grid.columnconfigure(1, weight=1)
 
         cur_perm = emp.permission_mode or cfg.permission_mode or "default"
         p_var = tk.StringVar(value=PERM_LABELS.get(cur_perm, "默认确认"))
         ttk.Label(opt_grid, text="执行权限", style="Muted.TLabel").grid(
-            row=0, column=0, sticky="w", padx=(0, px(8) if eng == "antigravity" else 0), pady=(0, px(3))
+            row=0, column=0, sticky="w", padx=(0, px(8) if has_second_col else 0), pady=(0, px(3))
         )
         Dropdown(
             opt_grid,
             list(PERM_LABELS.values()),
             variable=p_var,
             command=lambda val, e_id=emp.id, k=eng: self._on_emp_perm_change(e_id, k, PERM_REV.get(val, "default")),
-        ).grid(row=1, column=0, sticky="ew", padx=(0, px(8) if eng == "antigravity" else 0))
+        ).grid(row=1, column=0, sticky="ew", padx=(0, px(8) if has_second_col else 0))
 
         if eng == "antigravity":
             b_var = tk.StringVar(value="Python SDK" if cfg.backend == "sdk" else "agy CLI")
@@ -1442,6 +1658,15 @@ class AITeamChatApp:
                 ["agy CLI", "Python SDK"],
                 variable=b_var,
                 command=lambda val: self._on_agy_backend_change("sdk" if val == "Python SDK" else "cli"),
+            ).grid(row=1, column=1, sticky="ew")
+        elif eng == "claude":
+            cm_var = tk.StringVar(value="流式 JSON 模式" if cfg.backend == "cli" else "交互模式 (推荐)")
+            ttk.Label(opt_grid, text="运行模式", style="Muted.TLabel").grid(row=0, column=1, sticky="w", pady=(0, px(3)))
+            Dropdown(
+                opt_grid,
+                ["交互模式 (推荐)", "流式 JSON 模式"],
+                variable=cm_var,
+                command=lambda val: self._on_claude_backend_change("cli" if val == "流式 JSON 模式" else "interactive"),
             ).grid(row=1, column=1, sticky="ew")
 
         exe_row = ttk.Frame(card)
@@ -1479,6 +1704,82 @@ class AITeamChatApp:
             command=lambda k=eng, ev=exe_var: self._save_engine_path(k, ev.get()),
             padding=(px(9), px(4)),
         ).pack(side="right")
+
+    def _open_quota_dialog(self, emp: Employee) -> None:
+        self._close_emp_quick_switcher()
+        dialog = Modal(self.root, f"{emp.name} · 剩余额度", width=460, height=430)
+        ttk.Label(dialog.body, textvariable=self._quota_labels[emp.engine], style="Muted.TLabel", justify="left",
+                  wraplength=self.px(390)).pack(anchor="w")
+        host = ttk.Frame(dialog.body)
+        host.pack(fill="x")
+        self._quota_view = emp.engine, host
+        dialog.primary.configure(text="关闭")
+        ttk.Button(dialog.actions, textvariable=self._quota_actions[emp.engine],
+                   command=lambda: self._toggle_quota_query(emp.engine)).pack(side="left")
+        self._start_quota_query(emp.engine)
+
+    def _render_quota_windows(self, engine: str, windows: list[QuotaWindow]) -> None:
+        if not self._quota_view or self._quota_view[0] != engine:
+            return
+        host = self._quota_view[1]
+        if not host.winfo_exists():
+            return
+        for child in host.winfo_children():
+            child.destroy()
+        last_group = None
+        for row in windows:
+            if row.group != last_group:
+                ttk.Label(host, text=row.group, style="Strong.TLabel").pack(anchor="w", pady=(self.px(12), 0))
+                last_group = row.group
+            caption = ttk.Frame(host)
+            caption.pack(fill="x", pady=(self.px(5), self.px(2)))
+            ttk.Label(caption, text=row.window).pack(side="left")
+            if row.reset:
+                ttk.Label(caption, text=row.reset, style="Muted.TLabel").pack(side="left", padx=self.px(8))
+            ttk.Label(caption, text=row.remaining, style="Strong.TLabel").pack(side="right")
+            if row.percent is not None:
+                track = tk.Frame(host, bg="#E5E9EE", height=self.px(7))
+                track.pack(fill="x")
+                color = "#C74036" if row.percent <= 10 else "#BC761D" if row.percent <= 25 else WECHAT_GREEN
+                tk.Frame(track, bg=color).place(x=0, y=0, relwidth=row.percent / 100, relheight=1)
+
+    def _toggle_quota_query(self, engine: str) -> None:
+        if engine in self._quota_jobs:
+            token, _ = self._quota_jobs[engine]
+            threading.Thread(target=token.cancel, daemon=True).start()
+            return
+        self._start_quota_query(engine)
+
+    def _start_quota_query(self, engine: str) -> Future[QuotaReport]:
+        if engine in self._quota_jobs:
+            return self._quota_jobs[engine][1]
+        token = CancelToken()
+        result: Future[QuotaReport] = Future()
+        self._quota_jobs[engine] = token, result
+        self._quota_labels[engine].set("正在查询账号额度…")
+        self._render_quota_windows(engine, [])
+        self._quota_actions[engine].set("取消查询")
+
+        def fetch():
+            windows = []
+            try:
+                report = query_quota(engine, self.store.settings, token)
+                text, windows = report.source, report.windows
+                result.set_result(report)
+            except Exception as exc:
+                text = str(exc)
+                result.set_exception(exc)
+
+            def show():
+                self._quota_jobs.pop(engine, None)
+                self._quota_labels[engine].set(text)
+                self._render_quota_windows(engine, windows)
+                self._quota_actions[engine].set("刷新额度")
+
+            self._ui_calls.put(show)
+
+        threading.Thread(target=fetch, daemon=True).start()
+        return result
 
     # ------------------------------------------------------------------
     # Page 3: Pure Software Settings Page (Zero Engine/Employee Duplication!)
@@ -1600,7 +1901,7 @@ class AITeamChatApp:
         row_limits = SettingRow(
             sec_run,
             "无输出超时与上下文窗口",
-            "无新输出超时(0为不限)；首轮/无状态调用按条数与总字数双重封顶，续聊自动增量同步",
+            "超时默认 0，由 CLI 管理运行与重试。设为正数可启用工作台的无输出超时。",
         )
         row_limits.pack(fill="x")
         lim_box = ttk.Frame(row_limits.action)
@@ -2117,11 +2418,17 @@ class AITeamChatApp:
         ctitle = conv.title if len(conv.title) <= 20 else conv.title[:19] + "…"
         self.proj_crumb_var.set(pname)
         self.conv_title_var.set(ctitle)
-        wd_name = Path(proj.workdir).name or proj.workdir
+        wd_ok = bool(proj.workdir and os.path.isdir(proj.workdir))
+        wd_name = (Path(proj.workdir).name or proj.workdir) if proj.workdir else "未设置目录"
         if len(wd_name) > 14:
             wd_name = wd_name[:13] + "…"
         suffix = f" +{len(proj.extra_workdirs)}" if proj.extra_workdirs else ""
-        self.proj_workdir_var.set(f" {wd_name}{suffix}")
+        if wd_ok:
+            self.proj_workdir_var.set(f" {wd_name}{suffix}")
+            self.proj_workdir_lbl.configure(bg="#F3F4F6", fg="#5A6270")
+        else:
+            self.proj_workdir_var.set(f" 目录缺失 · {wd_name}")
+            self.proj_workdir_lbl.configure(bg="#FEF3C7", fg="#B45309")
         self.conv_status_var.set(self._conv_status.get(conv.id, ""))
 
     def _get_active_members(self, proj: Project | None) -> list[Employee]:
@@ -2143,7 +2450,8 @@ class AITeamChatApp:
                 self.queue_strip.pack_forget()
             return
         if not self.queue_strip.winfo_manager():
-            self.queue_strip.pack(before=self.composer, fill="x")
+            anchor_w = getattr(self, "composer_splitter", self.composer)
+            self.queue_strip.pack(before=anchor_w, fill="x")
         px = self.px
         running_ids = set(self.orchestrator.get_running_employee_ids(self.active_conv_id))
         for q in items[:3]:
@@ -2293,6 +2601,19 @@ class AITeamChatApp:
     # ------------------------------------------------------------------
     # Composer Input, @Mentions, Attachments, Sending
     # ------------------------------------------------------------------
+    def _on_input_yscroll(self, first: str, last: str) -> None:
+        if not hasattr(self, "input_scroll"):
+            return
+        self.input_scroll.set(first, last)
+        try:
+            overflow = (float(last) - float(first)) < 0.995
+        except ValueError:
+            overflow = False
+        if overflow and not self.input_scroll.winfo_manager():
+            self.input_scroll.pack(side="right", fill="y")
+        elif not overflow and self.input_scroll.winfo_manager():
+            self.input_scroll.pack_forget()
+
     def _sync_input_hint(self) -> None:
         has_text = bool(self.input_text.get("1.0", "end-1c"))
         if has_text and self.input_hint.winfo_manager():
@@ -2366,7 +2687,12 @@ class AITeamChatApp:
             return None
         if isinstance(clip, Image.Image):
             proj, _ = self._active_pair()
-            base_dir = Path(proj.workdir) if (proj and Path(proj.workdir).is_dir()) else Path(self.store.settings.default_workdir)
+            if proj is not None and not self._ensure_project_workdir(proj):
+                return "break"
+            base_dir = Path(proj.workdir) if (proj and proj.workdir and os.path.isdir(proj.workdir)) else Path(self.store.settings.default_workdir)
+            if not base_dir.is_dir():
+                notify(self.root, "当前工作目录不可用，请先重新选择项目目录。", kind="warning")
+                return "break"
             att_dir = base_dir / "_attachments"
             att_dir.mkdir(parents=True, exist_ok=True)
             fname = f"paste_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
@@ -2706,12 +3032,63 @@ class AITeamChatApp:
             self._update_composer_controls()
         return msg_dict, action
 
+    def _ensure_project_workdir(self, proj: Project) -> bool:
+        """Verify `proj.workdir` exists; if missing/moved/unavailable, prompt user to re-select (never silently fall back)."""
+        if proj.workdir and os.path.isdir(proj.workdir):
+            return True
+        missing_str = proj.workdir or "（未设置）"
+        ok = Dialogs.confirm(
+            self.root,
+            f"当前项目「{proj.name}」的工作目录不存在或暂不可访问：\n{missing_str}\n\n是否立即重新选择工作目录？",
+            title="工作目录不可用",
+        )
+        if not ok:
+            return False
+
+        init_dir = str(get_workspaces_root())
+        if proj.workdir:
+            cand = Path(proj.workdir)
+            for parent in cand.parents:
+                try:
+                    if parent.is_dir():
+                        init_dir = str(parent)
+                        break
+                except OSError:
+                    continue
+
+        while True:
+            chosen = filedialog.askdirectory(title=f"为项目「{proj.name}」重新选择工作目录", initialdir=init_dir)
+            if not chosen:
+                return False
+            resolved = str(Path(chosen).resolve())
+            if Path(resolved) == get_app_dir().resolve():
+                notify(self.root, "不能将项目工作目录设为工作台程序自身目录，请重新选择。", kind="warning")
+                continue
+            if not os.path.isdir(resolved):
+                notify(self.root, "所选目录不可访问，请重新选择。", kind="warning")
+                continue
+            if resolved in proj.extra_workdirs:
+                proj.extra_workdirs.remove(resolved)
+            proj.workdir = resolved
+            proj.external_bindings = detect_project_bindings(resolved)
+            self.store.update_project(proj, touch=True)
+            for c in self.store.get_project_conversations(proj.id):
+                self.store.reset_conversation_sessions(c.id)
+            self.chat_area._workdir = resolved
+            self._update_header()
+            self._refresh_drawer(force=True)
+            self._refresh_project_tree()
+            notify(self.root, f"已更新项目「{proj.name}」的工作目录至 {resolved}", kind="success")
+            return True
+
     def _execute_queued_turn(self, conv_id: str, *, queue_id: str = "", steer: bool = False) -> bool:
         conv = self.store.get_conversation(conv_id)
         if conv is None:
             return False
         proj = self.store.get_project(conv.project_id)
         if proj is None:
+            return False
+        if not self._ensure_project_workdir(proj):
             return False
         item = (
             self.orchestrator.pop_queued_by_id(conv_id, queue_id)
@@ -2753,6 +3130,10 @@ class AITeamChatApp:
             text, proj, conv, active_members, prefer_running=busy
         )
 
+        # Validate project workdir BEFORE clearing user input when invoking AI employees!
+        if targets and not self._ensure_project_workdir(proj):
+            return
+
         self.input_text.delete("1.0", "end")
         self.pending_attachments.clear()
         self._sync_input_hint()
@@ -2784,6 +3165,8 @@ class AITeamChatApp:
         proj, conv = self._active_pair()
         if proj is None or conv is None:
             return
+        if not self._ensure_project_workdir(proj):
+            return
         msgs = self.store.get_messages(conv.id)
         target_msg = next((m for m in msgs if m.id == msg_id), None)
         if target_msg is None:
@@ -2807,6 +3190,434 @@ class AITeamChatApp:
     def _stop_current_conversation(self) -> None:
         self.orchestrator.stop_conversation(self.active_conv_id)
         notify(self.root, "已请求停止当前对话正在运行的 AI 员工。", kind="info")
+
+    # ------------------------------------------------------------------
+    # Interactive Tool Approval & Mid-Turn Question Modal Queue (Desktop + Mobile Sync)
+    # ------------------------------------------------------------------
+    def _serialize_interaction_for_mobile(
+        self,
+        entry: _PendingInteraction,
+        *,
+        enrich_store: bool = True,
+    ) -> dict[str, Any]:
+        req = entry.req
+        conv = None
+        proj = None
+        emp = None
+        if enrich_store and threading.current_thread() is threading.main_thread():
+            conv = self.store.get_conversation(entry.conv_id)
+            proj = self.store.get_project(conv.project_id) if conv is not None else None
+            emp = next((e for e in self.store.employees if e.name == req.employee_name), None)
+            if emp is None:
+                emp = next((e for e in self.store.employees if e.engine == req.engine), None)
+        eng_meta = ENGINE_META.get(req.engine, ENGINE_META["custom"])
+        av_uri = ""
+        if emp is not None:
+            av_uri = self._encode_avatar_data_uri(resolve_engine_avatar(emp.engine, emp.avatar_path))
+
+        opts_out: list[dict[str, str]] = []
+        if req.kind != "question":
+            raw_opts = req.options or [
+                {"id": "allow", "label": "允许本次", "kind": "allow", "description": ""},
+                {"id": "allow_session", "label": "本会话允许", "kind": "allow_session", "description": ""},
+                {"id": "deny", "label": "拒绝", "kind": "deny", "description": ""},
+            ]
+            for o in raw_opts:
+                if isinstance(o, dict):
+                    opts_out.append({
+                        "id": str(o.get("id") or ""),
+                        "label": str(o.get("label") or ""),
+                        "kind": str(o.get("kind") or "deny"),
+                        "description": str(o.get("description") or ""),
+                    })
+
+        qs_out: list[dict[str, Any]] = []
+        if req.kind == "question":
+            for q_idx, q in enumerate(req.questions or []):
+                if not isinstance(q, dict):
+                    continue
+                q_id = str(q.get("id") or f"q_{q_idx}")
+                header = str(q.get("header") or "").strip()
+                q_text = str(q.get("question") or header or "请提供你的回答").strip()
+                q_opts = [
+                    {
+                        "label": str(o.get("label") or "").strip(),
+                        "description": str(o.get("description") or "").strip(),
+                    }
+                    for o in (q.get("options") or [])
+                    if isinstance(o, dict) and str(o.get("label") or "").strip()
+                ]
+                multi = bool(q.get("multi_select") or q.get("multiSelect"))
+                allow_other = bool(q.get("allow_other", True)) if q_opts else True
+                is_secret = bool(q.get("is_secret") or q.get("isSecret"))
+                qs_out.append({
+                    "id": q_id,
+                    "header": header,
+                    "question": q_text,
+                    "options": q_opts,
+                    "multi_select": multi,
+                    "allow_other": allow_other,
+                    "is_secret": is_secret,
+                })
+
+        return {
+            "id": entry.interaction_id,
+            "request_id": req.request_id,
+            "conversation_id": entry.conv_id,
+            "conversation_title": conv.title if conv is not None else "",
+            "project_id": proj.id if proj is not None else "",
+            "project_name": proj.name if proj is not None else "",
+            "kind": "question" if req.kind == "question" else "approval",
+            "employee_id": emp.id if emp is not None else "",
+            "employee_name": req.employee_name,
+            "engine": req.engine,
+            "engine_short": eng_meta.get("short", "AI"),
+            "engine_color": emp.color if emp is not None else eng_meta.get("color", "#4F46E5"),
+            "employee_initials": emp.initials if emp is not None else (req.employee_name[:2] or "AI"),
+            "employee_avatar": av_uri,
+            "title": req.title or ("需要你的回答" if req.kind == "question" else "请求执行权限"),
+            "tool_name": req.tool_name or "",
+            "summary": req.summary or "",
+            "detail": req.detail or "",
+            "options": opts_out,
+            "questions": qs_out,
+            "created_at": entry.created_at,
+        }
+
+    def _handle_engine_interaction(
+        self,
+        conv_id: str,
+        req: InteractionRequest,
+        cancel_token: CancelToken,
+    ) -> InteractionResponse:
+        """Called from engine worker threads; blocks until the user responds (desktop or mobile) or cancels."""
+        done_ev = threading.Event()
+        result_box: list[InteractionResponse | None] = [None]
+        entry = _PendingInteraction(
+            interaction_id=f"ix_{uuid.uuid4().hex[:12]}",
+            conv_id=conv_id,
+            req=req,
+            cancel_token=cancel_token,
+            done_ev=done_ev,
+            result_box=result_box,
+        )
+        entry.serialized = self._serialize_interaction_for_mobile(entry, enrich_store=False)
+        with self._interactions_lock:
+            self._pending_interactions[entry.interaction_id] = entry
+
+        def _on_cancel() -> None:
+            self._resolve_interaction(
+                entry.interaction_id,
+                InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="已取消"),
+                source="cancel",
+            )
+
+        cancel_token.register_closer(_on_cancel)
+        try:
+            if cancel_token.cancelled:
+                _on_cancel()
+                return result_box[0] or InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="已取消")
+            self._ui_calls.put(lambda e=entry: self._enqueue_interaction(e))
+            done_ev.wait()
+            return result_box[0] or InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="已取消")
+        finally:
+            cancel_token.unregister_closer(_on_cancel)
+            with self._interactions_lock:
+                self._pending_interactions.pop(entry.interaction_id, None)
+
+    def _enqueue_interaction(self, entry: _PendingInteraction) -> None:
+        if entry.resolved or entry.cancel_token.cancelled or entry.done_ev.is_set() or not self.root.winfo_exists():
+            self._resolve_interaction(
+                entry.interaction_id,
+                InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="已取消"),
+                source="cancel",
+            )
+            return
+        serialized = self._serialize_interaction_for_mobile(entry, enrich_store=True)
+        with self._interactions_lock:
+            if entry.resolved or entry.interaction_id not in self._pending_interactions:
+                return
+            entry.serialized = serialized
+        self.remote_bridge.broadcast_event(
+            "interaction_request",
+            {"conversation_id": entry.conv_id, "interaction": serialized},
+        )
+        self._interaction_queue.append(entry)
+        self._pump_interaction_queue()
+
+    def _resolve_interaction(
+        self,
+        interaction_id: str,
+        resp: InteractionResponse,
+        *,
+        source: str,
+    ) -> tuple[bool, str]:
+        with self._interactions_lock:
+            entry = self._pending_interactions.pop(interaction_id, None)
+            if entry is None:
+                return False, self._resolved_interactions.get(interaction_id, "")
+            if entry.resolved:
+                return False, self._resolved_interactions.get(interaction_id, "")
+            entry.resolved = True
+            if entry.result_box[0] is None:
+                entry.result_box[0] = resp
+            self._resolved_interactions[interaction_id] = source
+            while len(self._resolved_interactions) > 128:
+                self._resolved_interactions.popitem(last=False)
+
+        entry.done_ev.set()
+        self.remote_bridge.broadcast_event(
+            "interaction_resolved",
+            {
+                "interaction_id": interaction_id,
+                "conversation_id": entry.conv_id,
+                "source": source,
+                "cancelled": bool(resp.cancelled),
+            },
+        )
+        if source != "desktop":
+            self._ui_calls.put(lambda iid=interaction_id: self._dismiss_desktop_interaction(iid))
+        return True, source
+
+    def _dismiss_desktop_interaction(self, interaction_id: str) -> None:
+        self._interaction_queue = [
+            item for item in self._interaction_queue if item.interaction_id != interaction_id
+        ]
+        if self._active_interaction is not None and self._active_interaction.interaction_id == interaction_id:
+            active = self._active_interaction
+            self._active_interaction = None
+            dlg = active.dlg
+            active.dlg = None
+            if dlg is not None:
+                try:
+                    if hasattr(dlg, "_resolved"):
+                        setattr(dlg, "_resolved", True)
+                    if dlg.winfo_exists():
+                        dlg.close()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            if self.root.winfo_exists():
+                self.root.after(20, self._pump_interaction_queue)
+
+    def _pump_interaction_queue(self) -> None:
+        if not self.root.winfo_exists() or self._active_interaction is not None:
+            return
+        while self._interaction_queue:
+            entry = self._interaction_queue.pop(0)
+            if entry.resolved or entry.cancel_token.cancelled or entry.done_ev.is_set():
+                if not entry.done_ev.is_set():
+                    self._resolve_interaction(
+                        entry.interaction_id,
+                        InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="已取消"),
+                        source="cancel",
+                    )
+                continue
+
+            req = entry.req
+            try:
+                if self.root.state() == "iconic":
+                    self.root.deiconify()
+                if self.root.state() != "withdrawn":
+                    self.root.lift()
+            except Exception:
+                pass
+
+            # If desktop window is hidden/locked/not viewable (e.g. remote phone use while PC is locked),
+            # keep the interaction LIVE for mobile without spawning a doomed Tk Modal; retry desktop show later.
+            try:
+                self.root.update_idletasks()
+                host_viewable = self.root.state() != "withdrawn" and bool(self.root.winfo_viewable())
+            except Exception:
+                host_viewable = False
+            if not host_viewable:
+                self._interaction_queue.insert(0, entry)
+                self.root.after(400, self._pump_interaction_queue)
+                return
+
+            def _on_resolve(
+                payload: dict,
+                ent_ref: _PendingInteraction = entry,
+            ) -> None:
+                resp = InteractionResponse(
+                    cancelled=bool(payload.get("cancelled", False)),
+                    option_id=str(payload.get("option_id") or ""),
+                    kind=str(payload.get("kind") or ""),
+                    label=str(payload.get("label") or ""),
+                    answers=dict(payload.get("answers") or {}),
+                    by_question=dict(payload.get("by_question") or {}),
+                )
+                if self._active_interaction is ent_ref:
+                    self._active_interaction = None
+                ent_ref.dlg = None
+                self._resolve_interaction(ent_ref.interaction_id, resp, source="desktop")
+                if self.root.winfo_exists():
+                    self.root.after(20, self._pump_interaction_queue)
+
+            if req.kind == "question":
+                dlg: tk.Misc = UserQuestionDialog(
+                    self.root,
+                    employee_name=req.employee_name,
+                    engine=req.engine,
+                    title=req.title or "需要你的回答",
+                    questions=req.questions,
+                    on_resolve=_on_resolve,
+                )
+            else:
+                dlg = ToolApprovalDialog(
+                    self.root,
+                    employee_name=req.employee_name,
+                    engine=req.engine,
+                    title=req.title or "请求执行权限",
+                    tool_name=req.tool_name,
+                    summary=req.summary,
+                    detail=req.detail,
+                    options=req.options or None,
+                    on_resolve=_on_resolve,
+                )
+            entry.dlg = dlg
+            self._active_interaction = entry
+            return
+
+    def _close_all_interactions(self) -> None:
+        with self._interactions_lock:
+            pending_ids = list(self._pending_interactions.keys())
+        for iid in pending_ids:
+            self._resolve_interaction(
+                iid,
+                InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="已取消"),
+                source="cancel",
+            )
+        self._interaction_queue.clear()
+        if self._active_interaction is not None:
+            active = self._active_interaction
+            self._active_interaction = None
+            dlg = active.dlg
+            active.dlg = None
+            if dlg is not None:
+                try:
+                    if hasattr(dlg, "_resolved"):
+                        setattr(dlg, "_resolved", True)
+                    if dlg.winfo_exists():
+                        dlg.close()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+    def _remote_get_pending_interactions(self, conv_id: str = "") -> list[dict[str, Any]]:
+        cid = (conv_id or "").strip()
+        with self._interactions_lock:
+            items = [
+                dict(e.serialized)
+                for e in self._pending_interactions.values()
+                if not e.resolved and not e.cancel_token.cancelled and (not cid or e.conv_id == cid)
+            ]
+        return items
+
+    def _remote_respond_interaction(
+        self,
+        interaction_id: str,
+        payload: dict[str, Any],
+        dev: TrustedDevice,
+    ) -> dict[str, Any]:
+        iid = (interaction_id or "").strip()
+        if not iid:
+            return {"ok": False, "error": "缺少交互 ID", "code": "BAD_REQUEST"}
+        with self._interactions_lock:
+            entry = self._pending_interactions.get(iid)
+            if entry is None:
+                prev_src = self._resolved_interactions.get(iid)
+                if prev_src:
+                    return {"ok": True, "already_resolved": True, "resolved_by": prev_src}
+                return {"ok": False, "error": "该确认弹窗已结束或不存在", "code": "NOT_FOUND"}
+            req = entry.req
+
+        cancelled = bool(payload.get("cancelled", False))
+        if req.kind == "question":
+            if cancelled:
+                resp = InteractionResponse(
+                    cancelled=True,
+                    option_id="deny",
+                    kind="deny",
+                    label="已取消",
+                    answers={},
+                    by_question={},
+                )
+            else:
+                raw_answers = payload.get("answers") if isinstance(payload.get("answers"), dict) else {}
+                raw_by_q = payload.get("by_question") if isinstance(payload.get("by_question"), dict) else {}
+                answers_by_id: dict[str, list[str]] = {}
+                answers_by_q: dict[str, str] = {}
+                for q_idx, q in enumerate(req.questions or []):
+                    if not isinstance(q, dict):
+                        continue
+                    q_id = str(q.get("id") or f"q_{q_idx}")
+                    header = str(q.get("header") or "").strip()
+                    q_text = str(q.get("question") or header or "请提供你的回答").strip()
+                    val_raw = raw_answers.get(q_id)
+                    if isinstance(val_raw, list):
+                        vals = [str(v).strip() for v in val_raw if str(v).strip()]
+                    elif isinstance(val_raw, str) and val_raw.strip():
+                        vals = [val_raw.strip()]
+                    else:
+                        bq = str(raw_by_q.get(q_text) or "").strip()
+                        vals = [bq] if bq else []
+                    answers_by_id[q_id] = vals
+                    answers_by_q[q_text] = ", ".join(vals)
+                if not answers_by_id and raw_answers:
+                    for k, v in raw_answers.items():
+                        vals = (
+                            [str(x).strip() for x in v if str(x).strip()]
+                            if isinstance(v, list)
+                            else ([str(v).strip()] if str(v).strip() else [])
+                        )
+                        answers_by_id[str(k)] = vals
+                if not answers_by_q and raw_by_q:
+                    for k, v in raw_by_q.items():
+                        answers_by_q[str(k)] = str(v).strip()
+                if all(not v for v in answers_by_id.values()) and all(not v for v in answers_by_q.values()):
+                    return {"ok": False, "error": "请至少选择或填写一项回答"}
+                resp = InteractionResponse(
+                    cancelled=False,
+                    answers=answers_by_id,
+                    by_question=answers_by_q,
+                )
+        else:
+            raw_opts = list(req.options or [
+                {"id": "allow", "label": "允许本次", "kind": "allow", "description": ""},
+                {"id": "allow_session", "label": "本会话允许", "kind": "allow_session", "description": ""},
+                {"id": "deny", "label": "拒绝", "kind": "deny", "description": ""},
+            ])
+            if cancelled:
+                deny_opt = next((o for o in raw_opts if isinstance(o, dict) and o.get("kind") == "deny"), None)
+                resp = InteractionResponse(
+                    cancelled=True,
+                    option_id=str(deny_opt.get("id") if deny_opt else "deny"),
+                    kind="deny",
+                    label=str(deny_opt.get("label") if deny_opt else "拒绝"),
+                )
+            else:
+                opt_id = str(payload.get("option_id") or "").strip()
+                matched = next((o for o in raw_opts if isinstance(o, dict) and str(o.get("id") or "") == opt_id), None)
+                if matched is not None:
+                    resp = InteractionResponse(
+                        cancelled=False,
+                        option_id=str(matched.get("id") or ""),
+                        kind=str(matched.get("kind") or "deny"),
+                        label=str(matched.get("label") or ""),
+                    )
+                else:
+                    resp = InteractionResponse(
+                        cancelled=False,
+                        option_id=opt_id or "deny",
+                        kind=str(payload.get("kind") or "deny"),
+                        label=str(payload.get("label") or ""),
+                    )
+
+        did_resolve, resolved_by = self._resolve_interaction(iid, resp, source=f"mobile:{dev.device_id}")
+        return {
+            "ok": True,
+            "already_resolved": not did_resolve,
+            "resolved_by": resolved_by,
+        }
 
     # ------------------------------------------------------------------
     # Orchestrator UI Event Loop
@@ -2894,6 +3705,19 @@ class AITeamChatApp:
                 if conv.id == self.active_conv_id:
                     self._stream_dirty.add(mid)
 
+        elif ev.kind == "message_timeline":
+            mid = ev.payload["message_id"]
+            tl_ev = ev.payload.get("event")
+            msg = next((m for m in reversed(msgs) if m.id == mid), None)
+            if msg is not None and isinstance(tl_ev, dict):
+                if apply_timeline_event(msg.timeline, tl_ev):
+                    self.remote_bridge.broadcast_event(
+                        "message_timeline",
+                        {"conversation_id": conv.id, "message_id": mid, "event": dict(tl_ev)},
+                    )
+                    if conv.id == self.active_conv_id:
+                        self._stream_dirty.add(mid)
+
         elif ev.kind == "status":
             self._conv_status[conv.id] = ev.payload.get("text", "")
             if conv.id == self.active_conv_id:
@@ -2908,6 +3732,8 @@ class AITeamChatApp:
                 msg.status = ev.payload["status"]
                 msg.meta = ev.payload.get("meta", "")
                 msg.simulated = bool(ev.payload.get("simulated", False))
+                if isinstance(ev.payload.get("timeline"), list):
+                    msg.timeline = [dict(x) for x in ev.payload["timeline"] if isinstance(x, dict)]
                 self.store.update_message_row(msg)
                 self.remote_bridge.broadcast_event(
                     "message_done",
@@ -3297,8 +4123,10 @@ class AITeamChatApp:
         if proj is None:
             return
         if action == "open_dir":
-            if not open_path_default(proj.workdir):
-                notify(self.root, f"目录不存在：{proj.workdir}", kind="warning")
+            if not (proj.workdir and os.path.isdir(proj.workdir)):
+                self._ensure_project_workdir(proj)
+            elif not open_path_default(proj.workdir):
+                notify(self.root, f"目录无法打开：{proj.workdir}", kind="warning")
         elif action == "add_dir":
             chosen = filedialog.askdirectory(title="为项目添加更多文件夹", initialdir=proj.workdir)
             if not chosen:
@@ -3521,7 +4349,7 @@ class AITeamChatApp:
                 pass
 
     def _open_employee_quick_switcher(self, emp_id: str, x_root: int, y_root: int) -> str:
-        """Compact desktop floating popover to switch an employee's model & thinking effort in 1 click."""
+        """Quick model, effort and Codex speed controls for the chat page."""
         self._close_emp_quick_switcher()
         emp = self.store.get_employee(emp_id)
         if emp is None or emp.engine == "custom":
@@ -3536,6 +4364,7 @@ class AITeamChatApp:
         pop.attributes("-topmost", True)
         pop.configure(bg="#D0D7E2")
         self._emp_quick_popup = pop
+        pop.employee_id = emp.id
 
         card = tk.Frame(pop, bg="#FFFFFF", padx=px(12), pady=px(10))
         card.pack(fill="both", expand=True, padx=1, pady=1)
@@ -3565,6 +4394,9 @@ class AITeamChatApp:
         )
         close_lbl.pack(side="right")
         close_lbl.bind("<Button-1>", lambda _e: self._close_emp_quick_switcher())
+        if emp.engine in self._quota_labels:
+            ttk.Button(hdr, text="额度", takefocus=False, padding=(px(5), px(1)),
+                       command=lambda: self._open_quota_dialog(emp)).pack(side="right", padx=px(4))
 
         cur_model = [emp.model]
         cur_effort = [emp.reasoning_effort]
@@ -3618,6 +4450,46 @@ class AITeamChatApp:
         slider_host = tk.Frame(card, bg="#FFFFFF")
         slider_host.pack(fill="x")
 
+        if emp.engine == "codex":
+            speed_hdr = tk.Frame(card, bg="#FFFFFF")
+            speed_hdr.pack(fill="x", pady=(px(8), px(4)))
+            tk.Label(speed_hdr, text="响应速度", bg="#FFFFFF", fg="#6B7280",
+                     font=("Microsoft YaHei UI", 8, "bold")).pack(side="left")
+            speed_hint = tk.Label(speed_hdr, bg="#FFFFFF", fg="#896122", font=("Microsoft YaHei UI", 8))
+            speed_hint.pack(side="right")
+            speed_row = tk.Frame(card, bg="#FFFFFF")
+            speed_row.pack(fill="x")
+            speed_buttons = {}
+            for idx, (key, title) in enumerate(CODEX_SPEEDS.items()):
+                speed_row.columnconfigure(idx, weight=1, uniform="speed")
+                btn = tk.Button(
+                    speed_row, text=title, relief="flat", bd=0, highlightthickness=0, takefocus=False,
+                    activebackground="#DBF5E7", activeforeground="#067A3D", disabledforeground="#9CA3AF",
+                    pady=px(5), command=lambda k=key: self._apply_employee_model_effort(
+                        emp.id, codex_speed=k, announce=False),
+                )
+                btn.grid(row=0, column=idx, sticky="ew", padx=px(1))
+                speed_buttons[key] = btn
+            local_tier = profile.default_service_tier
+            inherited = {"fast": "加速 Fast", "priority": "加速 Fast", "default": "标准"}.get(local_tier, local_tier)
+            Tooltip(speed_buttons[""], "沿用已有会话或本机的速度设置" + (f"（本机为{inherited}）" if inherited else ""))
+            Tooltip(speed_buttons["default"], "下一轮起使用标准速度，包括原先已加速的会话")
+            Tooltip(speed_buttons["fast"], "下一轮起请求优先处理，保留当前模型和思考强度")
+
+            def _refresh_speed() -> None:
+                supported = profile.supports_fast(emp.model)
+                speed_hint.configure(text="当前模型不支持 Fast" if supported is False else "Fast 会消耗更多额度")
+                for key, btn in speed_buttons.items():
+                    selected = key == emp.codex_speed
+                    disabled = key == "fast" and supported is False
+                    btn.configure(
+                        state="disabled" if disabled else "normal", cursor="" if disabled else "hand2",
+                        bg="#E3F7EC" if selected else "#F5F7FA", fg="#067A3D" if selected else "#374151",
+                        font=("Microsoft YaHei UI", 8, "bold" if selected else "normal"),
+                    )
+
+            _refresh_speed()
+
         short_eff_map = {
             "": "默认",
             "off": "关闭",
@@ -3627,6 +4499,7 @@ class AITeamChatApp:
             "xhigh": "超高",
             "max": "极限",
             "ultra": "极致",
+            "persistent": "持续",
         }
 
         def _refresh_model_styles() -> None:
@@ -3759,6 +4632,16 @@ class AITeamChatApp:
         _refresh_model_styles()
         _render_effort_slider()
 
+        if emp.engine == "codex":
+            def _sync_codex_picker(_event) -> None:
+                if (cur_model[0], cur_effort[0]) != (emp.model, emp.reasoning_effort):
+                    cur_model[0], cur_effort[0] = emp.model, emp.reasoning_effort
+                    _refresh_model_styles()
+                    _render_effort_slider()
+                _refresh_speed()
+
+            pop.bind("<<CodexSettingsChanged>>", _sync_codex_picker)
+
         pop.update_idletasks()
         pw = max(px(286), pop.winfo_reqwidth())
         ph = pop.winfo_reqheight()
@@ -3792,12 +4675,23 @@ class AITeamChatApp:
         *,
         model: str | None = None,
         effort: str | None = None,
+        codex_speed: str | None = None,
         announce: bool = True,
     ) -> Employee | None:
         emp = self.store.get_employee(emp_id)
         if emp is None:
             return None
         prof = self.profiles.get(emp.engine)
+        if codex_speed is not None and (emp.engine != "codex" or codex_speed not in CODEX_SPEEDS):
+            raise ValueError("无效的 Codex 速度设置")
+        selected_model = model.strip() if model is not None else emp.model
+        if emp.engine == "codex" and prof and prof.supports_fast(selected_model) is False:
+            if codex_speed == "fast":
+                raise ValueError("当前模型不支持 Fast")
+            if codex_speed is None and emp.codex_speed == "fast":
+                codex_speed = "default"
+        if codex_speed is not None:
+            emp.codex_speed = codex_speed
         if model is not None:
             emp.model = model.strip()
             if prof and effort is None and emp.reasoning_effort:
@@ -3816,6 +4710,9 @@ class AITeamChatApp:
             emp.reasoning_effort = eff_clean
 
         self.store.upsert_employee(emp)
+        pop = self._emp_quick_popup
+        if emp.engine == "codex" and pop and pop.winfo_exists() and pop.employee_id == emp.id:
+            pop.event_generate("<<CodexSettingsChanged>>")
         host = self._emp_effort_hosts.get(emp.id)
         if host is not None and host.winfo_exists():
             self._render_emp_effort_dropdown(emp, host)
@@ -3833,7 +4730,8 @@ class AITeamChatApp:
         if announce:
             m_name, eff_now = self._effective_model_and_effort(emp)
             eff_s = f" · {format_effort_label(eff_now)}" if eff_now else ""
-            notify(self.root, f"{emp.name} 已切换：{m_name}{eff_s}", kind="success", duration=1600)
+            speed_s = f" · {CODEX_SPEEDS[emp.codex_speed]}" if emp.engine == "codex" else ""
+            notify(self.root, f"{emp.name} 已切换：{m_name}{eff_s}{speed_s}", kind="success", duration=1600)
         return emp
 
     def _on_emp_model_change(self, emp_id: str, model: str) -> None:
@@ -3857,6 +4755,15 @@ class AITeamChatApp:
         cfg.backend = backend
         self.store.save_settings()
         self._probe_single_async("antigravity")
+
+    def _on_claude_backend_change(self, backend: str) -> None:
+        cfg = self.store.settings.engines["claude"]
+        cfg.backend = backend
+        self.store.save_settings()
+        self.detections["claude"] = detect_engine("claude", cfg, probe=False, settings=self.store.settings)
+        self._render_employees_page(force=True)
+        lbl = "交互模式（推荐）" if backend != "cli" else "流式 JSON 模式"
+        notify(self.root, f"Claude Code 已切换为「{lbl}」", kind="success", duration=1800)
 
     def _save_engine_path(self, eng_key: str, exe: str) -> None:
         cfg = self.store.settings.engines[eng_key]
@@ -3913,6 +4820,9 @@ class AITeamChatApp:
         updated = EmployeeEditorDialog(self.root, emp, self.profiles).show_result()
         if updated is None:
             return
+        profile = self.profiles.get(updated.engine)
+        if updated.codex_speed == "fast" and profile and profile.supports_fast(updated.model) is False:
+            updated.codex_speed = "default"
         self.store.upsert_employee(updated)
         self._render_employees_page()
         self._refresh_quick_mention_bar()
@@ -4140,6 +5050,13 @@ class AITeamChatApp:
         if self.active_page == "remote":
             self._render_remote_page()
 
+    def _on_remote_tunnel_state_change(self) -> None:
+        def _refresh() -> None:
+            self._page_dirty["remote"] = True
+            if self.active_page == "remote":
+                self._render_remote_page()
+        self._ui_calls.put(_refresh)
+
     def _toggle_remote_tunnel(self) -> None:
         if self._remote_tunnel_busy:
             return
@@ -4349,6 +5266,10 @@ class AITeamChatApp:
             "effort": eff,
             "configured_model": e.model or "",
             "configured_effort": e.reasoning_effort or "",
+            **({
+                "codex_speed": e.codex_speed,
+                "model_fast_support": profile.model_fast_support,
+            } if e.engine == "codex" else {}),
             "default_model": profile.default_model or "",
             "default_effort": profile.default_effort or "",
             "models": models_out,
@@ -4404,6 +5325,7 @@ class AITeamChatApp:
                 "projects": projects_out,
                 "employees": emps_out,
                 "tts": self.remote_bridge.get_tts_voices_payload(),
+                "pending_interactions": self._remote_get_pending_interactions(""),
             }
         return self._call_on_ui(_work)
 
@@ -4430,6 +5352,7 @@ class AITeamChatApp:
                     "queued": self.orchestrator.get_queued_turns(conv.id),
                 },
                 "messages": [self._serialize_message_for_mobile(m, proj) for m in msgs],
+                "pending_interactions": self._remote_get_pending_interactions(""),
             }
         return self._call_on_ui(_work)
 
@@ -4478,6 +5401,11 @@ class AITeamChatApp:
             targets, _reason = self.orchestrator.resolve_targets(
                 text, proj, conv, active_members, prefer_running=busy
             )
+            if targets and not (proj.workdir and os.path.isdir(proj.workdir)):
+                return {
+                    "ok": False,
+                    "error": f"项目工作目录不存在或暂不可访问：{proj.workdir or '（未设置）'}。请在电脑端重新选择该项目的工作目录后再试。",
+                }
             if not targets:
                 # First message without @: persist user message without invoking any AI model
                 msg_dict = self._record_user_message_only(
@@ -4555,6 +5483,21 @@ class AITeamChatApp:
     def _remote_open_external(self, payload: dict) -> dict:
         return self._call_on_ui(lambda: self._open_or_import_external_conversation(payload))
 
+    def _remote_query_quota(self, emp_id: str) -> dict:
+        def start() -> Future[QuotaReport]:
+            emp = self.store.get_employee(emp_id)
+            if emp is None or emp.engine not in self._quota_labels:
+                raise ValueError("该员工不支持额度查询")
+            return self._start_quota_query(emp.engine)
+
+        try:
+            result = self._call_on_ui(start)
+            return result.result(timeout=50).mobile_payload()
+        except TimeoutError:
+            return {"ok": False, "error": "额度查询超时，请稍后刷新"}
+        except (ValueError, OSError, RuntimeError) as exc:
+            return {"ok": False, "error": str(exc)}
+
     def _remote_update_employee(self, emp_id: str, payload: dict) -> dict:
         def _work() -> dict:
             emp = self.store.get_employee(emp_id)
@@ -4564,12 +5507,15 @@ class AITeamChatApp:
                 return {"ok": False, "error": "自定义命令员工暂不支持快捷切换模型"}
             model_arg = str(payload["model"]) if "model" in payload and payload["model"] is not None else None
             effort_arg = str(payload["effort"]) if "effort" in payload and payload["effort"] is not None else None
-            updated = self._apply_employee_model_effort(
-                emp_id,
-                model=model_arg,
-                effort=effort_arg,
-                announce=True,
-            )
+            speed = payload.get("codex_speed")
+            if "codex_speed" in payload and not isinstance(speed, str):
+                return {"ok": False, "error": "无效的 Codex 速度设置"}
+            try:
+                updated = self._apply_employee_model_effort(
+                    emp_id, model=model_arg, effort=effort_arg, codex_speed=speed, announce=True,
+                )
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             if updated is None:
                 return {"ok": False, "error": "更新员工配置失败"}
             return {"ok": True, "employee": self._serialize_employee_for_mobile(updated)}
@@ -4587,6 +5533,11 @@ class AITeamChatApp:
             proj = self.store.get_project(conv.project_id)
             if proj is None:
                 return {"ok": False, "error": "项目不存在"}
+            if not (proj.workdir and os.path.isdir(proj.workdir)):
+                return {
+                    "ok": False,
+                    "error": f"项目工作目录不存在或暂不可访问：{proj.workdir or '（未设置）'}。请在电脑端重新选择该项目的工作目录后再试。",
+                }
             msgs = self.store.get_messages(conv.id)
             target_msg = next((m for m in msgs if m.id == msg_id), None)
             if target_msg is None:
@@ -4628,12 +5579,15 @@ class AITeamChatApp:
         return self._call_on_ui(_work)
 
     def _on_close(self) -> None:
+        self._close_all_interactions()
         try:
             self.root.withdraw()
         except tk.TclError:
             pass
         self._close_emp_quick_switcher()
         self.remote_bridge.stop()
+        for token, _ in self._quota_jobs.values():
+            token.cancel()
         self.orchestrator.stop_all()
         self.store.close()
         if hasattr(self, "chrome"):

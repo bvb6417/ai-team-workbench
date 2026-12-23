@@ -1,16 +1,23 @@
 """Project-scoped multi-agent conversation orchestrator: default DeepSeek assistant + on-demand @mentions."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import queue
 import re
 import threading
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote
 
-from .engines import CancelToken, LiveTurnHandle, run_employee_turn
+from .engines import (
+    CancelToken,
+    InteractionRequest,
+    InteractionResponse,
+    LiveTurnHandle,
+    apply_timeline_event,
+    run_employee_turn,
+)
 from .external_history import find_agy_brain_dir
 from .models import (
     ENGINE_META,
@@ -150,6 +157,46 @@ def _supports_session_resume(employee: Employee, settings: AppSettings) -> bool:
     return employee.engine in ("codex", "claude", "deepseek")
 
 
+def _relay_hint(project: Project, employee: Employee, members: list[Employee]) -> str:
+    peers = "、".join(m.name for m in members if m.id != employee.id)
+    if project.auto_relay and project.max_relay_rounds > 0 and peers:
+        return (f"【群内协作】你是{employee.name}。可接力的同事有：{peers}。需要同事执行任务时，"
+                "在最终回复末尾单独写一行「@员工全名 具体任务」，多人各写一行。"
+                "工作台会将任务发给对方，回复显示在本群，无需另开 CLI。")
+    return ""
+
+
+def _relay_requests(message: ChatMessage, members: list[Employee]) -> list[tuple[Employee, str]]:
+    """Read only trailing handoff lines outside Markdown code or quotations."""
+    if message.status != "done":
+        return []
+    _, full = split_voice_reply(message.content)
+    requests: list[tuple[Employee, str]] = []
+    fence = ""
+    named_members = sorted(members, key=lambda e: -len(e.name))
+    for line in (full or message.content).rstrip().splitlines():
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not line[marker.end():].strip():
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+        if not line.strip():
+            continue
+        # Longest exact display name wins (employee names may contain spaces).
+        for emp in named_members:
+            match = re.match(r"^ {0,3}[@＠]" + re.escape(emp.name) + r"(?=$|[\s:：,，])", line, re.I)
+            if match:
+                if emp.id != message.sender_id:
+                    task = line[match.end():].lstrip(" :：,，\t") or message.content
+                    requests.append((emp, f"{message.sender_name} → {emp.name}：{task}"))
+                break
+        else:
+            requests.clear()
+    return requests
+
+
 @dataclass
 class UIEvent:
     kind: str  # message_start | message_delta | message_tool | message_done | status | queue_updated | dequeue_next | batch_done
@@ -233,8 +280,16 @@ class GroupOrchestrator:
     def __init__(self, event_queue: "queue.Queue[UIEvent]") -> None:
         self.events = event_queue
         self._lock = threading.Lock()
+        self._targets_changed = threading.Condition(self._lock)
         self._active_runs: dict[str, list[_ActiveRun]] = {}
         self._queued_turns: dict[str, list[QueuedTurn]] = {}
+        self._interaction_handler: Callable[[str, InteractionRequest, CancelToken], InteractionResponse] | None = None
+
+    def set_interaction_handler(
+        self,
+        handler: Callable[[str, InteractionRequest, CancelToken], InteractionResponse] | None,
+    ) -> None:
+        self._interaction_handler = handler
 
     def is_conversation_busy(self, conv_id: str) -> bool:
         with self._lock:
@@ -246,27 +301,15 @@ class GroupOrchestrator:
 
     def get_running_employee_ids(self, conv_id: str) -> list[str]:
         with self._lock:
-            runs = list(self._active_runs.get(conv_id, []))
-        out: list[str] = []
-        for r in runs:
-            if r.superseded or r.token.cancelled:
-                continue
-            for tid in r.target_ids:
-                if tid not in out:
-                    out.append(tid)
-        return out
+            return list(dict.fromkeys(eid for r in self._active_runs.get(conv_id, [])
+                                      if not r.superseded and not r.token.cancelled
+                                      for eid in r.target_ids))
 
     def get_live_steerable_employee_ids(self, conv_id: str) -> list[str]:
         with self._lock:
-            runs = list(self._active_runs.get(conv_id, []))
-        out: list[str] = []
-        for r in runs:
-            if r.superseded or r.token.cancelled:
-                continue
-            for eid, handle in r.handles.items():
-                if handle.supports_live_steer and eid not in out:
-                    out.append(eid)
-        return out
+            return list(dict.fromkeys(eid for r in self._active_runs.get(conv_id, [])
+                                      if not r.superseded and not r.token.cancelled
+                                      for eid, h in r.handles.items() if h.supports_live_steer))
 
     def try_live_steer(
         self,
@@ -283,13 +326,13 @@ class GroupOrchestrator:
 
         Returns `(live_steered, remaining)` so callers can dispatch/restart only those not live-steered.
         """
-        with self._lock:
-            runs = [r for r in self._active_runs.get(conv_id, []) if not r.superseded and not r.token.cancelled]
         handle_map: dict[str, tuple[_ActiveRun, LiveTurnHandle]] = {}
-        for r in runs:
-            for eid, h in r.handles.items():
-                if h.supports_live_steer:
-                    handle_map[eid] = (r, h)
+        with self._lock:
+            for r in self._active_runs.get(conv_id, []):
+                if not r.superseded and not r.token.cancelled:
+                    for eid, h in r.handles.items():
+                        if h.supports_live_steer:
+                            handle_map[eid] = (r, h)
 
         if not handle_map:
             return [], list(targets)
@@ -538,10 +581,8 @@ class GroupOrchestrator:
         )
         if voice_mode:
             lines.append(VOICE_MODE_INSTRUCTION)
-        if project.auto_relay:
-            peers = "、".join(f"@{m.name}" for m in members if m.id != employee.id)
-            if peers:
-                lines.append(f"【协作交棒】仅在需要其他工具接力时在末尾 @ 对应名称（{peers}）。")
+        if hint := _relay_hint(project, employee, members):
+            lines.append(hint)
 
         lines.append("\n【近期对话】")
         if omitted > 0:
@@ -551,7 +592,7 @@ class GroupOrchestrator:
         if injected:
             lines.append("\n【中途插入指令】用户在你上一轮生成中途插入了最新消息，请立即按最新要求调整方向并回复：")
         elif relay_sender:
-            lines.append(f"\n请针对 {relay_sender} 的最新消息直接回复：")
+            lines.append(f"\n【本轮接力任务】\n{relay_sender}\n请在群内回复。")
         else:
             lines.append("\n请结合以上对话直接回复最新一条消息：")
         return "\n".join(lines)
@@ -626,10 +667,8 @@ class GroupOrchestrator:
                 lines.append("【本轮附图（已随请求附带图像）】\n" + "\n".join(f"- {p}" for p in delta_images))
             else:
                 lines.append("【本轮涉及的本地图片（如需看图请直接用读文件工具查看）】\n" + "\n".join(f"- {p}" for p in delta_images))
-        if project.auto_relay:
-            peers = "、".join(f"@{m.name}" for m in members if m.id != employee.id)
-            if peers:
-                lines.append(f"【协作交棒】仅在需要其他工具接力时在末尾 @ 对应名称（{peers}）。")
+        if hint := _relay_hint(project, employee, members):
+            lines.append(hint)
 
         if voice_mode:
             lines.append(VOICE_MODE_INSTRUCTION)
@@ -661,7 +700,7 @@ class GroupOrchestrator:
         if injected:
             lines.append("\n【中途插入指令】用户在上一轮生成中途插入了最新消息，请立即按最新要求调整并回复：")
         elif relay_sender:
-            lines.append(f"\n请针对 {relay_sender} 的最新消息直接回复：")
+            lines.append(f"\n【本轮接力任务】\n{relay_sender}\n请在群内回复。")
         else:
             lines.append("\n请结合以上新消息直接回复最新一条：")
         return "\n".join(lines), delta_images
@@ -742,7 +781,7 @@ class GroupOrchestrator:
                     return
                 prev.done_event.wait(timeout=5.0)
 
-            relay_candidates: list[tuple[str, Employee]] = []
+            replies: list[ChatMessage] = []
             if project.dispatch_mode == "parallel" and len(targets) > 1:
                 results_map: dict[str, ChatMessage] = {}
                 threads: list[threading.Thread] = []
@@ -767,10 +806,7 @@ class GroupOrchestrator:
                     msg = results_map.get(emp.id)
                     if msg:
                         working_history.append(msg)
-                        if project.auto_relay and msg.status == "done":
-                            mentioned, _ = self.parse_mentions(msg.content, [m for m in active_members if m.id != emp.id])
-                            for nxt in mentioned:
-                                relay_candidates.append((emp.name, nxt))
+                        replies.append(msg)
             else:
                 for emp in targets:
                     if token.cancelled:
@@ -782,42 +818,55 @@ class GroupOrchestrator:
                     )
                     if msg is not None:
                         working_history.append(msg)
-                        if project.auto_relay and msg.status == "done":
-                            mentioned, _ = self.parse_mentions(msg.content, [m for m in active_members if m.id != emp.id])
-                            for nxt in mentioned:
-                                relay_candidates.append((emp.name, nxt))
+                        replies.append(msg)
 
-            rounds = 0
             max_rounds = max(0, min(5, int(project.max_relay_rounds))) if project.auto_relay else 0
-            while relay_candidates and rounds < max_rounds and not token.cancelled:
-                rounds += 1
-                next_round: list[tuple[str, Employee]] = []
-                seen_ids: set[str] = set()
-                for from_name, emp in relay_candidates:
-                    if token.cancelled or emp.id in seen_ids:
+            with self._targets_changed:
+                run.target_ids.clear()
+                self._targets_changed.notify_all()
+            for round_number in range(1, max_rounds + 1):
+                assignments: dict[str, list[str]] = {}
+                for reply in replies:
+                    for emp, task in _relay_requests(reply, active_members):
+                        assignments.setdefault(emp.id, []).append(task)
+                if not assignments or not project.auto_relay or token.cancelled:
+                    break
+                replies = []
+                for eid, tasks in assignments.items():
+                    emp = next(e for e in active_members if e.id == eid)
+                    if not emp.enabled or eid in project.muted_members:
                         continue
-                    seen_ids.add(emp.id)
+                    with self._targets_changed:
+                        while not token.cancelled and any(
+                            eid in other.target_ids for other in self._active_runs.get(conversation.id, [])
+                        ):
+                            self._targets_changed.wait(timeout=0.25)
+                        if token.cancelled or run.superseded or not project.auto_relay:
+                            return
+                        run.target_ids.add(eid)
+                        run.latest_steer_msg_id = ""
+                    task_text = "\n".join(dict.fromkeys(tasks))
                     msg = self._execute_single(
                         project,
                         conversation,
                         emp,
                         active_members,
                         working_history,
-                        working_history[-1].content if working_history else user_text,
+                        task_text,
                         [],
                         settings,
                         token,
                         run=run,
-                        relay_sender=from_name,
+                        relay_sender=task_text,
+                        last_relay=round_number == max_rounds,
                         voice_mode=voice_mode,
                     )
                     if msg is not None:
                         working_history.append(msg)
-                        if msg.status == "done":
-                            mentioned, _ = self.parse_mentions(msg.content, [m for m in active_members if m.id != emp.id])
-                            for nxt in mentioned:
-                                next_round.append((emp.name, nxt))
-                relay_candidates = next_round
+                        replies.append(msg)
+                    with self._targets_changed:
+                        run.target_ids.discard(eid)
+                        self._targets_changed.notify_all()
         finally:
             run.done_event.set()
             remaining_runs = 0
@@ -830,6 +879,7 @@ class GroupOrchestrator:
                     self._active_runs.pop(conversation.id, None)
                 remaining_runs = len(self._active_runs.get(conversation.id, []))
                 has_queued = bool(self._queued_turns.get(conversation.id))
+                self._targets_changed.notify_all()
 
             if remaining_runs == 0 and not run.superseded:
                 if has_queued and not token.cancelled:
@@ -851,6 +901,7 @@ class GroupOrchestrator:
         *,
         run: _ActiveRun | None = None,
         relay_sender: str = "",
+        last_relay: bool = False,
         injected: bool = False,
         voice_mode: bool = False,
     ) -> ChatMessage | None:
@@ -874,13 +925,17 @@ class GroupOrchestrator:
             timestamp=now_iso(),
             status="streaming",
             tool_events=[],
+            timeline=[],
             simulated=settings.simulation_mode,
         )
-        self.events.put(UIEvent("message_start", conversation.id, {"message": msg, "employee": emp}))
+        self.events.put(UIEvent("message_start", conversation.id, {"message": replace(msg, tool_events=[], timeline=[]), "employee": emp}))
         self.events.put(UIEvent("status", conversation.id, {"text": f"{emp.name} 正在输入…", "employee_id": emp.id}))
 
+        prompt_members = [] if last_relay else active_members
+        if last_relay:
+            relay_sender += "\n已到本次接力轮数上限，请直接在群内交付结果。"
         full_prompt = self.build_prompt(
-            emp, project, conversation, active_members, working_history, settings, attachments,
+            emp, project, conversation, prompt_members, working_history, settings, attachments,
             relay_sender=relay_sender, injected=injected, voice_mode=voice_mode,
         )
         valid_hist = _filter_valid_history(working_history)
@@ -897,7 +952,7 @@ class GroupOrchestrator:
 
         if will_resume:
             delta_prompt, delta_images = self.build_incremental_prompt(
-                emp, project, conversation, active_members, working_history, settings, attachments,
+                emp, project, conversation, prompt_members, working_history, settings, attachments,
                 relay_sender=relay_sender, injected=injected, voice_mode=voice_mode,
             )
             if delta_prompt:
@@ -917,6 +972,18 @@ class GroupOrchestrator:
         cur_synced_id = [synced_msg_id]
         did_split = [False]
         split_got_activity = [False]
+        tl_lock = threading.Lock()
+
+        def _finalize_timeline(tl: list[dict[str, Any]], final_status: str) -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for seg in tl:
+                s = dict(seg)
+                if s.get("kind") == "thinking":
+                    s["done"] = True
+                elif s.get("kind") == "tool" and s.get("status") == "running":
+                    s["status"] = "error" if final_status == "error" else ("denied" if final_status == "stopped" else "done")
+                out.append(s)
+            return out
 
         def on_delta(chunk: str) -> None:
             if chunk:
@@ -928,14 +995,49 @@ class GroupOrchestrator:
                 split_got_activity[0] = True
                 self.events.put(UIEvent("message_tool", conversation.id, {"message_id": cur_msg[0].id, "tool": label}))
 
+        def on_timeline(ev_obj: dict[str, Any]) -> None:
+            if not isinstance(ev_obj, dict):
+                return
+            split_got_activity[0] = True
+            with tl_lock:
+                mid = cur_msg[0].id
+                changed = apply_timeline_event(cur_msg[0].timeline, ev_obj)
+            if changed:
+                self.events.put(UIEvent("message_timeline", conversation.id, {"message_id": mid, "event": dict(ev_obj)}))
+
+        def on_interaction(req: InteractionRequest) -> InteractionResponse:
+            handler = self._interaction_handler
+            if handler is None or token.cancelled:
+                return InteractionResponse(cancelled=True, option_id="deny", kind="deny", label="拒绝")
+            self.events.put(
+                UIEvent(
+                    "status",
+                    conversation.id,
+                    {"text": f"{emp.name} 等待你确认：{req.title}", "employee_id": emp.id},
+                )
+            )
+            resp = handler(conversation.id, req, token)
+            if not token.cancelled:
+                self.events.put(
+                    UIEvent(
+                        "status",
+                        conversation.id,
+                        {"text": f"{emp.name} 正在输入…", "employee_id": emp.id},
+                    )
+                )
+            return resp
+
         def on_turn_split(turn_text: str, turn_sid: str, turn_meta: str) -> None:
             """Finalize Turn 1's bubble cleanly and open a fresh streaming bubble BELOW the user's live-steer message."""
             did_split[0] = True
             split_got_activity[0] = False
-            prev = cur_msg[0]
-            prev.content = turn_text or "（已在处理中途接收实时插话）"
-            prev.status = "done"
-            prev.meta = turn_meta
+            with tl_lock:
+                prev = cur_msg[0]
+                prev.content = turn_text or "（已在处理中途接收实时插话）"
+                prev.status = "done"
+                prev.meta = turn_meta
+                prev.timeline = _finalize_timeline(prev.timeline, "done")
+                prev_tl_copy = [dict(x) for x in prev.timeline]
             if turn_sid:
                 with self._lock:
                     conversation.sessions[emp.id] = turn_sid
@@ -954,6 +1056,7 @@ class GroupOrchestrator:
                         "synced_msg_id": cur_synced_id[0],
                         "employee_id": emp.id,
                         "simulated": settings.simulation_mode,
+                        "timeline": prev_tl_copy,
                     },
                 )
             )
@@ -968,14 +1071,16 @@ class GroupOrchestrator:
                 timestamp=now_iso(),
                 status="streaming",
                 tool_events=["⚡ 已承接实时插话，正在执行…"],
+                timeline=[],
                 simulated=settings.simulation_mode,
             )
-            cur_msg[0] = nxt
+            with tl_lock:
+                cur_msg[0] = nxt
             if run is not None:
                 with self._lock:
                     if run.latest_steer_msg_id:
                         cur_synced_id[0] = run.latest_steer_msg_id
-            self.events.put(UIEvent("message_start", conversation.id, {"message": nxt, "employee": emp}))
+            self.events.put(UIEvent("message_start", conversation.id, {"message": replace(nxt, tool_events=list(nxt.tool_events), timeline=[]), "employee": emp}))
             self.events.put(UIEvent("status", conversation.id, {"text": f"{emp.name} 正在处理实时插话…", "employee_id": emp.id}))
 
         try:
@@ -995,6 +1100,8 @@ class GroupOrchestrator:
                 project_binding=project_binding,
                 live_handle=live_handle,
                 on_turn_split=on_turn_split,
+                on_timeline=on_timeline,
+                on_interaction=on_interaction,
             )
         finally:
             live_handle.detach()
@@ -1026,6 +1133,10 @@ class GroupOrchestrator:
         else:
             final_msg.status = "done"
 
+        with tl_lock:
+            final_msg.timeline = _finalize_timeline(final_msg.timeline, final_msg.status)
+            final_tl_copy = [dict(x) for x in final_msg.timeline]
+
         # Always retain a valid CLI session_id even on timeout/stop so the next message resumes
         # instead of restarting from scratch; advance session_cursors only when the turn succeeded.
         if result.session_id:
@@ -1052,6 +1163,7 @@ class GroupOrchestrator:
                     "synced_msg_id": final_synced,
                     "employee_id": emp.id,
                     "simulated": result.simulated,
+                    "timeline": final_tl_copy,
                 },
             )
         )

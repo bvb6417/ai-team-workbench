@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS employees (
     system_prompt TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL DEFAULT '',
     reasoning_effort TEXT NOT NULL DEFAULT '',
+    codex_speed TEXT NOT NULL DEFAULT '',
     permission_mode TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
     extra_args TEXT NOT NULL DEFAULT '',
@@ -54,7 +55,7 @@ CREATE TABLE IF NOT EXISTS projects (
     description TEXT NOT NULL DEFAULT '',
     dispatch_mode TEXT NOT NULL DEFAULT 'sequential',
     default_target TEXT NOT NULL DEFAULT 'sticky_last',
-    auto_relay INTEGER NOT NULL DEFAULT 0,
+    auto_relay INTEGER NOT NULL DEFAULT 1,
     max_relay_rounds INTEGER NOT NULL DEFAULT 2,
     pinned INTEGER NOT NULL DEFAULT 0,
     collapsed INTEGER NOT NULL DEFAULT 0,
@@ -101,6 +102,7 @@ CREATE TABLE IF NOT EXISTS messages (
     timestamp TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'done',
     tool_events TEXT NOT NULL DEFAULT '[]',
+    timeline TEXT NOT NULL DEFAULT '[]',
     meta TEXT NOT NULL DEFAULT '',
     simulated INTEGER NOT NULL DEFAULT 0,
     attachments TEXT NOT NULL DEFAULT '[]',
@@ -162,6 +164,8 @@ class WorkspaceStore:
         emp_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(employees)").fetchall()}
         if "reasoning_effort" not in emp_cols:
             self.conn.execute("ALTER TABLE employees ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
+        if "codex_speed" not in emp_cols:
+            self.conn.execute("ALTER TABLE employees ADD COLUMN codex_speed TEXT NOT NULL DEFAULT ''")
 
         proj_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(projects)").fetchall()}
         if "extra_workdirs" not in proj_cols:
@@ -180,6 +184,10 @@ class WorkspaceStore:
         sess_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(conversation_sessions)").fetchall()}
         if "last_seen_msg_id" not in sess_cols:
             self.conn.execute("ALTER TABLE conversation_sessions ADD COLUMN last_seen_msg_id TEXT NOT NULL DEFAULT ''")
+
+        msg_cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(messages)").fetchall()}
+        if "timeline" not in msg_cols:
+            self.conn.execute("ALTER TABLE messages ADD COLUMN timeline TEXT NOT NULL DEFAULT '[]'")
 
     def close(self) -> None:
         try:
@@ -353,7 +361,11 @@ class WorkspaceStore:
         # Settings
         row = self.conn.execute("SELECT value FROM settings WHERE key='app_settings'").fetchone()
         if row:
-            self.settings = AppSettings.from_dict(json.loads(row["value"]), self.default_workdir)
+            raw_settings = json.loads(row["value"])
+            need_save = not bool(raw_settings.get("claude_interactive_migrated"))
+            self.settings = AppSettings.from_dict(raw_settings, self.default_workdir)
+            if need_save:
+                self.save_settings()
         else:
             self.settings = AppSettings(default_workdir=self.default_workdir)
             self.settings.ensure_defaults(self.default_workdir)
@@ -373,6 +385,7 @@ class WorkspaceStore:
                     system_prompt=r["system_prompt"],
                     model=r["model"],
                     reasoning_effort=r["reasoning_effort"] if "reasoning_effort" in keys else "",
+                    codex_speed=r["codex_speed"],
                     permission_mode=r["permission_mode"],
                     enabled=bool(r["enabled"]),
                     extra_args=r["extra_args"],
@@ -568,18 +581,19 @@ class WorkspaceStore:
         self.conn.execute(
             """
             INSERT INTO employees(id, sort_order, name, role, engine, color, initials, system_prompt,
-                                  model, reasoning_effort, permission_mode, enabled, extra_args, avatar_path)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  model, reasoning_effort, permission_mode, enabled, extra_args, avatar_path, codex_speed)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name, role=excluded.role, engine=excluded.engine, color=excluded.color,
                 initials=excluded.initials, system_prompt=excluded.system_prompt, model=excluded.model,
                 reasoning_effort=excluded.reasoning_effort, permission_mode=excluded.permission_mode,
+                codex_speed=excluded.codex_speed,
                 enabled=excluded.enabled, extra_args=excluded.extra_args, avatar_path=excluded.avatar_path
             """,
             (
                 emp.id, sort_order, emp.name, emp.role, emp.engine, emp.color, emp.initials,
                 emp.system_prompt, emp.model, emp.reasoning_effort, emp.permission_mode,
-                int(emp.enabled), emp.extra_args, emp.avatar_path,
+                int(emp.enabled), emp.extra_args, emp.avatar_path, emp.codex_speed,
             ),
         )
         self.conn.commit()
@@ -836,14 +850,16 @@ class WorkspaceStore:
         self.conn.execute(
             """
             INSERT OR REPLACE INTO messages(id, conversation_id, sender_type, sender_id, sender_name,
-                                            engine, content, timestamp, status, tool_events, meta,
+                                            engine, content, timestamp, status, tool_events, timeline, meta,
                                             simulated, attachments)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg.id, msg.conversation_id, msg.sender_type, msg.sender_id, msg.sender_name,
                 msg.engine, msg.content, msg.timestamp, msg.status,
-                json.dumps(msg.tool_events, ensure_ascii=False), msg.meta,
+                json.dumps(msg.tool_events, ensure_ascii=False),
+                json.dumps(msg.timeline, ensure_ascii=False),
+                msg.meta,
                 int(msg.simulated), json.dumps(msg.attachments, ensure_ascii=False),
             ),
         )
@@ -860,6 +876,14 @@ class WorkspaceStore:
             status = r["status"]
             if status == "streaming":
                 status = "stopped"
+            rkeys = r.keys()
+            raw_tl = r["timeline"] if "timeline" in rkeys else "[]"
+            try:
+                tl = json.loads(raw_tl or "[]")
+                if not isinstance(tl, list):
+                    tl = []
+            except Exception:
+                tl = []
             items.append(
                 ChatMessage(
                     id=r["id"],
@@ -872,6 +896,7 @@ class WorkspaceStore:
                     timestamp=r["timestamp"],
                     status=status,
                     tool_events=json.loads(r["tool_events"] or "[]"),
+                    timeline=tl,
                     meta=r["meta"],
                     simulated=bool(r["simulated"]),
                     attachments=json.loads(r["attachments"] or "[]"),
@@ -915,11 +940,13 @@ class WorkspaceStore:
     def update_message_row(self, msg: ChatMessage) -> None:
         self.conn.execute(
             """
-            UPDATE messages SET content=?, status=?, tool_events=?, meta=?, simulated=?
+            UPDATE messages SET content=?, status=?, tool_events=?, timeline=?, meta=?, simulated=?
             WHERE id=?
             """,
             (
-                msg.content, msg.status, json.dumps(msg.tool_events, ensure_ascii=False),
+                msg.content, msg.status,
+                json.dumps(msg.tool_events, ensure_ascii=False),
+                json.dumps(msg.timeline, ensure_ascii=False),
                 msg.meta, int(msg.simulated), msg.id,
             ),
         )
