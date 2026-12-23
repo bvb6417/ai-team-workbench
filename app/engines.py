@@ -972,42 +972,10 @@ def find_antigravity_app() -> tuple[str, str]:
     return "", ""
 
 
-def detect_antigravity_vbs_proxy() -> str:
-    """Auto-detect PROXY_URL / HTTPS_PROXY from any launcher .vbs beside Antigravity.exe."""
-    app_exe, _ = find_antigravity_app()
-    if not app_exe:
-        return ""
-    app_dir = Path(app_exe).parent
-    try:
-        vbs_files = sorted(app_dir.glob("*.vbs"))
-    except OSError:
-        return ""
-    for vf in vbs_files:
-        try:
-            txt = vf.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for pat in (
-            r'PROXY_URL\s*=\s*"([^"]+)"',
-            r'HTTPS_PROXY["\']?\)\s*=\s*"([^"]+)"',
-            r'--proxy-server=(?:"([^"]+)"|([^\s"]+))',
-        ):
-            m = re.search(pat, txt, flags=re.IGNORECASE)
-            if m:
-                val = (m.group(1) or (m.group(2) if m.lastindex and m.lastindex >= 2 else "") or "").strip()
-                if val and "://" in val:
-                    return val
-    return ""
-
-
-def resolve_effective_proxy(settings: AppSettings | None, engine: str) -> str:
-    """Resolve effective proxy URL for CLI subprocesses (explicit setting, or auto-inherit .vbs proxy launcher for agy)."""
-    explicit = (getattr(settings, "proxy_url", "") or "").strip() if settings is not None else ""
-    if explicit:
-        return explicit
-    if engine == "antigravity":
-        return detect_antigravity_vbs_proxy()
-    return ""
+def resolve_effective_proxy(settings: AppSettings | None, engine: str = "") -> str:
+    """Resolve optional explicit proxy URL from settings for CLI subprocesses."""
+    _ = engine
+    return (getattr(settings, "proxy_url", "") or "").strip() if settings is not None else ""
 
 
 def _proxy_env(proxy_url: str) -> dict[str, str]:

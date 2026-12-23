@@ -46,7 +46,6 @@ from .engines import (
     apply_timeline_event,
     detect_all_engines,
     detect_all_local_profiles,
-    detect_antigravity_vbs_proxy,
     detect_engine,
     format_effort_label,
 )
@@ -1924,13 +1923,11 @@ class AITeamChatApp:
 
         ttk.Separator(sec_run).pack(fill="x", padx=px(14))
 
-        vbs_proxy = detect_antigravity_vbs_proxy()
-        proxy_sub = (
-            f"留空自动复用 Antigravity 同目录代理启动脚本（已识别: {vbs_proxy}）"
-            if vbs_proxy
-            else "可选，如 socks5://127.0.0.1:10808 或 http://127.0.0.1:7890（注入 CLI 子进程）"
+        row_proxy = SettingRow(
+            sec_run,
+            "CLI 网络代理",
+            "可选，留空使用系统默认网络环境（如 http://127.0.0.1:7890，注入 CLI 子进程）",
         )
-        row_proxy = SettingRow(sec_run, "CLI 网络代理", proxy_sub)
         row_proxy.pack(fill="x")
         px_box = ttk.Frame(row_proxy.action)
         px_box.pack()
@@ -1938,7 +1935,7 @@ class AITeamChatApp:
         PlaceholderEntry(
             px_box,
             textvariable=px_var,
-            placeholder=vbs_proxy or "socks5://127.0.0.1:10808",
+            placeholder="http://127.0.0.1:7890",
             width=24,
         ).pack(side="left", padx=(0, px(6)))
         ttk.Button(
@@ -4868,9 +4865,7 @@ class AITeamChatApp:
         if cleaned:
             notify(self.root, f"已保存 CLI 代理：{cleaned}", kind="success")
         else:
-            auto_p = detect_antigravity_vbs_proxy()
-            msg = f"已恢复自动识别 Antigravity 代理（{auto_p}）。" if auto_p else "已清空手动代理，将使用系统默认环境。"
-            notify(self.root, msg, kind="info")
+            notify(self.root, "已清空手动代理，将使用系统默认环境。", kind="info")
 
     def _set_sim_mode(self, enabled: bool) -> None:
         self.store.settings.simulation_mode = enabled

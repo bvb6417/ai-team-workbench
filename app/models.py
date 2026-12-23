@@ -272,7 +272,7 @@ class AppSettings:
     context_max_chars: int = 12000
     use_session_resume: bool = True
     simulation_mode: bool = False
-    proxy_url: str = ""  # empty = auto-inherit Antigravity proxy launcher script when present
+    proxy_url: str = ""  # optional explicit proxy URL; empty = use system network environment
     remote_enabled: bool = False
     remote_port: int = 18765
     remote_prefix: str = ""

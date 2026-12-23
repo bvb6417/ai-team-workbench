@@ -6,6 +6,9 @@
 > that orchestrates local AI CLIs (**Antigravity**, **Codex**, **Claude Code**, **DeepSeek Harness**, and custom CLI templates)
 > inside project-scoped conversations, paired with a native Android companion app secured by Android Keystore ECDSA P-256 keys.
 
+> [!WARNING]
+> **关于 Claude Code 的使用风险提示**：**不建议通过本程序使用 Claude Code**。如仍选择通过本程序调用 Claude Code，由此导致的账号封禁或任何其他后果均由使用者自行承担，与本程序及作者无关。
+
 ## 核心特性
 
 ### 1. 多 AI CLI 群聊编排
