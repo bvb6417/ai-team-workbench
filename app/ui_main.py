@@ -79,7 +79,7 @@ from .paths import (
     resolve_user_avatar,
 )
 from .remote_server import MobileRemoteBridge, PendingPairRequest
-from .remote_tunnel import find_cloudflared
+from .remote_tunnel import find_cloudflared, normalize_custom_remote_origin, parse_ssh_target
 from .storage import WorkspaceStore
 from .ui_chat_area import ChatMessageArea, lock_child_redraw, open_path_default
 from .ui_dialogs import (
@@ -100,6 +100,12 @@ DIVIDER = "#E1E2E8"
 WECHAT_GREEN = "#07C160"
 WECHAT_GREEN_HOVER = "#06AD56"
 SIDEBAR_W = 268
+REMOTE_MODE_LABELS = {
+    "public": "免费公共隧道（零配置）",
+    "external": "已有固定入口（Tailscale / 反代）",
+    "ssh": "自建 VPS（域名 + SSH 转发）",
+}
+REMOTE_MODE_REV = {v: k for k, v in REMOTE_MODE_LABELS.items()}
 
 
 @dataclass
@@ -166,6 +172,9 @@ class AITeamChatApp:
         self._active_interaction: _PendingInteraction | None = None
         self.orchestrator.set_interaction_handler(self._handle_engine_interaction)
         self._remote_tunnel_busy = False
+        self._remote_ui_mode: str = ""
+        self._remote_cfg_expanded: bool = False
+        self._remote_draft: dict[str, str] | None = None
         self._remote_qr_photo: tk.PhotoImage | None = None
         self._mobile_avatar_cache: dict[tuple[str, int], str] = {}
         self.remote_bridge = MobileRemoteBridge(
@@ -190,6 +199,10 @@ class AITeamChatApp:
             get_proxy_url=lambda: self.store.settings.proxy_url,
             prefix=self.store.settings.remote_prefix,
             port=self.store.settings.remote_port or 18765,
+            custom_remote_url=self.store.settings.remote_custom_url,
+            ssh_target=self.store.settings.remote_ssh_target,
+            ssh_key=self.store.settings.remote_ssh_key,
+            ssh_remote_port=self.store.settings.remote_ssh_remote_port or 18765,
         )
         self.remote_bridge.sync_trusted_devices_cache(self.store.trusted_devices)
         self.remote_bridge.tunnel.set_on_state_change(self._on_remote_tunnel_state_change)
@@ -199,6 +212,8 @@ class AITeamChatApp:
         if self.store.settings.remote_enabled:
             try:
                 self.remote_bridge.start()
+                if self.remote_bridge.uses_custom_ssh:
+                    self.root.after(250, lambda: self._start_or_restart_remote_tunnel(restart=False, silent=True))
             except Exception:
                 pass
         self.detections: dict[str, DetectionResult] = detect_all_engines(self.store.settings, probe=False)
@@ -1973,6 +1988,10 @@ class AITeamChatApp:
             return
         pending = self.remote_bridge.get_pending_requests()
         online_ids = tuple(sorted(self.remote_bridge.online_device_ids()))
+        st_cfg = self.store.settings
+        saved_mode = self._saved_remote_mode()
+        ui_mode = self._effective_remote_mode()
+        show_form = ui_mode != "public" and (self._remote_cfg_expanded or saved_mode != ui_mode)
         sig = (
             bool(self.remote_bridge.running),
             self.remote_bridge.actual_port,
@@ -1982,6 +2001,12 @@ class AITeamChatApp:
             self.remote_bridge.wan_base_url(),
             self.remote_bridge.tunnel.last_error,
             bool(self._remote_tunnel_busy),
+            st_cfg.remote_custom_url,
+            st_cfg.remote_ssh_target,
+            st_cfg.remote_ssh_key,
+            int(st_cfg.remote_ssh_remote_port or 18765),
+            ui_mode,
+            bool(show_form),
             self.remote_bridge.get_pair_code() if self.remote_bridge.running else "",
             online_ids,
             tuple(r.req_id for r in pending),
@@ -2060,42 +2085,229 @@ class AITeamChatApp:
 
         ttk.Separator(sec_conn).pack(fill="x", padx=px(14))
 
-        tun_kind = self.remote_bridge.tunnel.tunnel_kind
-        tun_warn = self.remote_bridge.tunnel.last_error
-        if tunnel_on:
-            if tun_kind != "Cloudflare" and tun_warn:
-                tun_sub = f"已开启（{tun_kind}，延迟偏高；Cloudflare 回退原因：{tun_warn[:60]}）：{wan_url}"
-            else:
-                tun_sub = f"已开启（{tun_kind}）：{wan_url}"
-        else:
-            tun_sub = (
-                f"出门 4G/5G 远程连接电脑（已识别 cloudflared：{Path(cf_bin).name}）"
-                if cf_bin
-                else "出门 4G/5G 远程连接电脑（自动使用内置 OpenSSH 隧道）"
+        # Remote access mode selector (zero-config public tunnel vs external fixed URL vs self-hosted VPS SSH)
+        if ui_mode == "public":
+            mode_sub = "无需 VPS 或域名，开启即用（重启后临时地址变更）"
+        elif ui_mode == "external":
+            mode_sub = (
+                f"已固定入口：{st_cfg.remote_custom_url}（重启免重扫）"
+                if saved_mode == "external"
+                else "填写已有固定地址（Tailscale / FRP / 反代），重启免重扫"
             )
-        row_tun = SettingRow(sec_conn, "外网公网 HTTPS 隧道", tun_sub)
-        row_tun.pack(fill="x")
-        tun_box = ttk.Frame(row_tun.action)
-        tun_box.pack()
-        if self._remote_tunnel_busy:
-            Badge(tun_box, text="隧道建立中…", kind="info").pack(side="left")
         else:
-            if tunnel_on:
+            mode_sub = (
+                f"{st_cfg.remote_custom_url} · {st_cfg.remote_ssh_target}"
+                if saved_mode == "ssh"
+                else "经自有 VPS 的 SSH 反向隧道提供固定 HTTPS，重启免重扫"
+            )
+
+        row_mode = SettingRow(sec_conn, "外网接入方式", mode_sub)
+        row_mode.pack(fill="x")
+        mode_box = ttk.Frame(row_mode.action)
+        mode_box.pack()
+        mode_var = tk.StringVar(value=REMOTE_MODE_LABELS[ui_mode])
+        Dropdown(
+            mode_box,
+            list(REMOTE_MODE_LABELS.values()),
+            variable=mode_var,
+            command=self._on_remote_mode_change,
+            width=26,
+        ).pack(side="left")
+        if ui_mode in ("external", "ssh") and saved_mode == ui_mode:
+            ttk.Button(
+                mode_box,
+                text="收起配置" if show_form else "编辑配置",
+                command=self._toggle_remote_cfg_editor,
+                padding=(px(10), px(4)),
+            ).pack(side="left", padx=(px(6), 0))
+
+        if show_form:
+            draft = self._remote_draft if self._remote_draft is not None else {
+                "url": st_cfg.remote_custom_url,
+                "ssh": st_cfg.remote_ssh_target,
+                "port": str(st_cfg.remote_ssh_remote_port or 18765),
+                "key": st_cfg.remote_ssh_key,
+            }
+            self._remote_draft = dict(draft)
+            form_wrap = ttk.Frame(sec_conn, padding=(px(16), px(6), px(16), px(12)))
+            form_wrap.pack(fill="x")
+
+            url_var = tk.StringVar(value=draft.get("url", ""))
+            url_var.trace_add("write", lambda *_a, v=url_var: self._set_remote_draft("url", v.get()))
+
+            if ui_mode == "external":
+                ext_row = ttk.Frame(form_wrap)
+                ext_row.pack(fill="x")
+                ttk.Label(ext_row, text="固定访问地址", style="Muted.TLabel").pack(side="left", padx=(0, px(8)))
+                PlaceholderEntry(
+                    ext_row,
+                    textvariable=url_var,
+                    placeholder="https://ai.example.com 或 http://100.x.x.x:18765",
+                    width=34,
+                ).pack(side="left", fill="x", expand=True, padx=(0, px(8)))
                 ttk.Button(
-                    tun_box,
-                    text="重建隧道",
-                    style="TButton",
-                    command=self._restart_remote_tunnel,
+                    ext_row,
+                    text="保存并应用",
+                    style="Primary.TButton",
+                    command=lambda v=url_var: self._save_remote_external(v.get()),
                     padding=(px(10), px(4)),
                 ).pack(side="left", padx=(0, px(6)))
-            tun_btn_txt = "关闭外网隧道" if tunnel_on else "开启外网隧道"
+                ttk.Button(
+                    ext_row,
+                    text="取消",
+                    command=self._cancel_remote_cfg_editor,
+                    padding=(px(10), px(4)),
+                ).pack(side="left")
+            else:
+                ssh_var = tk.StringVar(value=draft.get("ssh", ""))
+                port_var = tk.StringVar(value=draft.get("port", "18765"))
+                key_var = tk.StringVar(value=draft.get("key", ""))
+                ssh_var.trace_add("write", lambda *_a, v=ssh_var: self._set_remote_draft("ssh", v.get()))
+                port_var.trace_add("write", lambda *_a, v=port_var: self._set_remote_draft("port", v.get()))
+                key_var.trace_add("write", lambda *_a, v=key_var: self._set_remote_draft("key", v.get()))
+
+                r1 = ttk.Frame(form_wrap)
+                r1.pack(fill="x", pady=(0, px(8)))
+                ttk.Entry(r1, textvariable=port_var, width=8).pack(side="right")
+                ttk.Label(r1, text="远端端口", style="Muted.TLabel").pack(side="right", padx=(px(10), px(6)))
+                ttk.Label(r1, text="固定域名", style="Muted.TLabel", width=8).pack(side="left", padx=(0, px(6)))
+                PlaceholderEntry(
+                    r1,
+                    textvariable=url_var,
+                    placeholder="https://ai.example.com",
+                    width=18,
+                ).pack(side="left", fill="x", expand=True, padx=(0, px(12)))
+                ttk.Label(r1, text="VPS SSH", style="Muted.TLabel").pack(side="left", padx=(0, px(6)))
+                PlaceholderEntry(
+                    r1,
+                    textvariable=ssh_var,
+                    placeholder="ubuntu@your-vps[:22]",
+                    width=16,
+                ).pack(side="left", fill="x", expand=True)
+
+                r2 = ttk.Frame(form_wrap)
+                r2.pack(fill="x")
+                ttk.Label(r2, text="SSH 私钥", style="Muted.TLabel", width=8).pack(side="left", padx=(0, px(6)))
+                PlaceholderEntry(
+                    r2,
+                    textvariable=key_var,
+                    placeholder="私钥文件路径（留空使用系统默认密钥）",
+                    width=30,
+                ).pack(side="left", fill="x", expand=True, padx=(0, px(8)))
+                ttk.Button(
+                    r2,
+                    text="选择私钥",
+                    command=lambda v=key_var: self._pick_custom_ssh_key(v),
+                    padding=(px(8), px(4)),
+                ).pack(side="left", padx=(0, px(6)))
+                ttk.Button(
+                    r2,
+                    text="保存并应用",
+                    style="Primary.TButton",
+                    command=lambda u=url_var, s=ssh_var, k=key_var, p=port_var: self._save_remote_ssh_mode(u.get(), s.get(), k.get(), p.get()),
+                    padding=(px(10), px(4)),
+                ).pack(side="left", padx=(0, px(6)))
+                ttk.Button(
+                    r2,
+                    text="取消",
+                    command=self._cancel_remote_cfg_editor,
+                    padding=(px(10), px(4)),
+                ).pack(side="left")
+
+        ttk.Separator(sec_conn).pack(fill="x", padx=px(14))
+
+        tun_kind = self.remote_bridge.tunnel.tunnel_kind
+        tun_warn = self.remote_bridge.tunnel.last_error
+        if saved_mode == "external":
+            row_tun = SettingRow(
+                sec_conn,
+                "外网固定入口",
+                f"当前入口：{wan_url or st_cfg.remote_custom_url}",
+            )
+            row_tun.pack(fill="x")
+            tun_box = ttk.Frame(row_tun.action)
+            tun_box.pack()
             ttk.Button(
                 tun_box,
-                text=tun_btn_txt,
-                style="Primary.TButton" if not tunnel_on else "TButton",
-                command=self._toggle_remote_tunnel,
+                text="测试连通",
+                style="Primary.TButton",
+                command=self._test_custom_remote_async,
                 padding=(px(10), px(4)),
             ).pack(side="left")
+        elif saved_mode == "ssh":
+            if tunnel_on:
+                tun_sub = (
+                    f"已开启（{tun_warn}）：{wan_url}"
+                    if tun_warn
+                    else f"已开启（自动保活重连）：{wan_url}"
+                )
+            elif tun_warn:
+                tun_sub = f"未就绪（{tun_warn}）"
+            else:
+                tun_sub = f"待开启（经 {st_cfg.remote_ssh_target} 自动转发至远端 {st_cfg.remote_ssh_remote_port} 端口）"
+            row_tun = SettingRow(sec_conn, "自建固定 HTTPS 隧道", tun_sub)
+            row_tun.pack(fill="x")
+            tun_box = ttk.Frame(row_tun.action)
+            tun_box.pack()
+            if self._remote_tunnel_busy:
+                Badge(tun_box, text="隧道连接中…", kind="info").pack(side="left")
+            else:
+                if tunnel_on:
+                    ttk.Button(
+                        tun_box,
+                        text="测试连通",
+                        command=self._test_custom_remote_async,
+                        padding=(px(10), px(4)),
+                    ).pack(side="left", padx=(0, px(6)))
+                    ttk.Button(
+                        tun_box,
+                        text="重连",
+                        style="TButton",
+                        command=self._restart_remote_tunnel,
+                        padding=(px(10), px(4)),
+                    ).pack(side="left", padx=(0, px(6)))
+                ttk.Button(
+                    tun_box,
+                    text="关闭" if tunnel_on else "开启固定隧道",
+                    style="Primary.TButton" if not tunnel_on else "TButton",
+                    command=self._toggle_remote_tunnel,
+                    padding=(px(10), px(4)),
+                ).pack(side="left")
+        else:
+            if tunnel_on:
+                if tun_kind != "Cloudflare" and tun_warn:
+                    tun_sub = f"已开启（{tun_kind}，延迟偏高；Cloudflare 回退原因：{tun_warn[:60]}）：{wan_url}"
+                else:
+                    tun_sub = f"已开启（{tun_kind}）：{wan_url}"
+            else:
+                tun_sub = (
+                    f"出门 4G/5G 远程连接电脑（已识别 cloudflared：{Path(cf_bin).name}）"
+                    if cf_bin
+                    else "出门 4G/5G 远程连接电脑（自动使用内置 OpenSSH 隧道）"
+                )
+            row_tun = SettingRow(sec_conn, "外网公网 HTTPS 隧道", tun_sub)
+            row_tun.pack(fill="x")
+            tun_box = ttk.Frame(row_tun.action)
+            tun_box.pack()
+            if self._remote_tunnel_busy:
+                Badge(tun_box, text="隧道建立中…", kind="info").pack(side="left")
+            else:
+                if tunnel_on:
+                    ttk.Button(
+                        tun_box,
+                        text="重建隧道",
+                        style="TButton",
+                        command=self._restart_remote_tunnel,
+                        padding=(px(10), px(4)),
+                    ).pack(side="left", padx=(0, px(6)))
+                tun_btn_txt = "关闭外网隧道" if tunnel_on else "开启外网隧道"
+                ttk.Button(
+                    tun_box,
+                    text=tun_btn_txt,
+                    style="Primary.TButton" if not tunnel_on else "TButton",
+                    command=self._toggle_remote_tunnel,
+                    padding=(px(10), px(4)),
+                ).pack(side="left")
 
         ttk.Separator(sec_conn).pack(fill="x", padx=px(14))
 
@@ -5045,6 +5257,191 @@ class AITeamChatApp:
         if self.active_page == "remote":
             self._render_remote_page()
 
+    def _saved_remote_mode(self) -> str:
+        if self.remote_bridge.uses_custom_ssh:
+            return "ssh"
+        if self.remote_bridge.has_custom_remote:
+            return "external"
+        return "public"
+
+    def _effective_remote_mode(self) -> str:
+        if self._remote_ui_mode in REMOTE_MODE_LABELS:
+            return self._remote_ui_mode
+        return self._saved_remote_mode()
+
+    def _set_remote_draft(self, key: str, value: str) -> None:
+        if self._remote_draft is None:
+            self._remote_draft = {}
+        self._remote_draft[key] = value
+
+    def _on_remote_mode_change(self, label: str) -> None:
+        mode = REMOTE_MODE_REV.get(label, "public")
+        if mode == self._effective_remote_mode():
+            return
+        if mode == "public":
+            self._remote_ui_mode = "public"
+            self._remote_cfg_expanded = False
+            self._remote_draft = None
+            if self.remote_bridge.has_custom_remote:
+                self.remote_bridge.stop_tunnel()
+                self.store.settings.remote_custom_url = ""
+                self.store.save_settings()
+                self.remote_bridge.configure_custom_remote(
+                    custom_remote_url="",
+                    ssh_target=self.store.settings.remote_ssh_target,
+                    ssh_key=self.store.settings.remote_ssh_key,
+                    ssh_remote_port=self.store.settings.remote_ssh_remote_port,
+                )
+                notify(self.root, "已切换为免费公共隧道模式。", kind="info")
+            self._page_dirty["remote"] = True
+            if self.active_page == "remote":
+                self._render_remote_page(force=True)
+            return
+
+        self._remote_ui_mode = mode
+        self._remote_cfg_expanded = True
+        st = self.store.settings
+        self._remote_draft = {
+            "url": st.remote_custom_url,
+            "ssh": st.remote_ssh_target,
+            "port": str(st.remote_ssh_remote_port or 18765),
+            "key": st.remote_ssh_key,
+        }
+        self._page_dirty["remote"] = True
+        if self.active_page == "remote":
+            self._render_remote_page(force=True)
+
+    def _toggle_remote_cfg_editor(self) -> None:
+        self._remote_cfg_expanded = not self._remote_cfg_expanded
+        if self._remote_cfg_expanded:
+            st = self.store.settings
+            self._remote_draft = {
+                "url": st.remote_custom_url,
+                "ssh": st.remote_ssh_target,
+                "port": str(st.remote_ssh_remote_port or 18765),
+                "key": st.remote_ssh_key,
+            }
+        else:
+            self._remote_draft = None
+        self._page_dirty["remote"] = True
+        if self.active_page == "remote":
+            self._render_remote_page(force=True)
+
+    def _cancel_remote_cfg_editor(self) -> None:
+        self._remote_ui_mode = ""
+        self._remote_cfg_expanded = False
+        self._remote_draft = None
+        self._page_dirty["remote"] = True
+        if self.active_page == "remote":
+            self._render_remote_page(force=True)
+
+    def _save_remote_external(self, raw_url: str) -> None:
+        cleaned = (raw_url or "").strip()
+        if not cleaned:
+            notify(self.root, "请先填写固定访问地址（例如 https://ai.example.com）。", kind="warning")
+            return
+        try:
+            normalized = normalize_custom_remote_origin(cleaned)
+        except ValueError as exc:
+            notify(self.root, str(exc), kind="warning")
+            return
+        self.remote_bridge.stop_tunnel()
+        self.store.settings.remote_custom_url = normalized
+        self.store.settings.remote_ssh_target = ""
+        self.store.save_settings()
+        self.remote_bridge.configure_custom_remote(
+            custom_remote_url=normalized,
+            ssh_target="",
+            ssh_key=self.store.settings.remote_ssh_key,
+            ssh_remote_port=self.store.settings.remote_ssh_remote_port,
+        )
+        self._remote_ui_mode = "external"
+        self._remote_cfg_expanded = False
+        self._remote_draft = None
+        self._page_dirty["remote"] = True
+        if self.active_page == "remote":
+            self._render_remote_page(force=True)
+        notify(self.root, f"已启用固定远程入口：{normalized}", kind="success")
+
+    def _pick_custom_ssh_key(self, target_var: tk.StringVar) -> None:
+        cur = target_var.get().strip().strip('"')
+        init_dir = str(Path(cur).parent) if cur and Path(cur).parent.is_dir() else str(Path.home() / ".ssh")
+        if not Path(init_dir).is_dir():
+            init_dir = str(Path.home())
+        chosen = filedialog.askopenfilename(
+            title="选择 SSH 私钥文件",
+            initialdir=init_dir,
+            filetypes=[("SSH 私钥", "*.key *.pem *id_*"), ("所有文件", "*.*")],
+        )
+        if chosen:
+            target_var.set(chosen)
+
+    def _save_remote_ssh_mode(self, raw_url: str, target: str, key_path: str, remote_port: str) -> None:
+        cleaned_url = (raw_url or "").strip()
+        t_clean = (target or "").strip()
+        k_clean = (key_path or "").strip().strip('"')
+        if not cleaned_url:
+            notify(self.root, "请填写固定域名（例如 https://ai.example.com）。", kind="warning")
+            return
+        try:
+            normalized = normalize_custom_remote_origin(cleaned_url)
+        except ValueError as exc:
+            notify(self.root, str(exc), kind="warning")
+            return
+        if not t_clean:
+            notify(self.root, "请填写 VPS SSH 地址（例如 ubuntu@your-vps 或 root@1.2.3.4:22）。", kind="warning")
+            return
+        try:
+            parse_ssh_target(t_clean)
+        except ValueError as exc:
+            notify(self.root, str(exc), kind="warning")
+            return
+        if k_clean and not Path(k_clean).expanduser().is_file():
+            notify(self.root, f"找不到 SSH 私钥文件：{k_clean}", kind="warning")
+            return
+        try:
+            r_port = int((remote_port or "18765").strip())
+            if not 1 <= r_port <= 65535:
+                raise ValueError
+        except ValueError:
+            notify(self.root, "远端端口须为 1–65535 之间的整数。", kind="warning")
+            return
+
+        self.remote_bridge.stop_tunnel()
+        self.store.settings.remote_custom_url = normalized
+        self.store.settings.remote_ssh_target = t_clean
+        self.store.settings.remote_ssh_key = k_clean
+        self.store.settings.remote_ssh_remote_port = r_port
+        self.store.save_settings()
+        self.remote_bridge.configure_custom_remote(
+            custom_remote_url=normalized,
+            ssh_target=t_clean,
+            ssh_key=k_clean,
+            ssh_remote_port=r_port,
+        )
+        self._remote_ui_mode = "ssh"
+        self._remote_cfg_expanded = False
+        self._remote_draft = None
+        self._page_dirty["remote"] = True
+        if self.active_page == "remote":
+            self._render_remote_page(force=True)
+        if self.remote_bridge.running:
+            self._start_or_restart_remote_tunnel(restart=True)
+        else:
+            notify(self.root, "已保存自建 VPS 固定隧道配置。", kind="success")
+
+    def _test_custom_remote_async(self) -> None:
+        notify(self.root, "正在探测固定远程地址连通性…", kind="info", duration=1800)
+
+        def _work() -> None:
+            ok, msg = self.remote_bridge.test_custom_remote(timeout=6.0)
+            try:
+                self.root.after(0, lambda: notify(self.root, msg, kind="success" if ok else "warning", duration=4200))
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
     def _on_remote_tunnel_state_change(self) -> None:
         def _refresh() -> None:
             self._page_dirty["remote"] = True
@@ -5068,7 +5465,7 @@ class AITeamChatApp:
             return
         self._start_or_restart_remote_tunnel(restart=True)
 
-    def _start_or_restart_remote_tunnel(self, *, restart: bool = False) -> None:
+    def _start_or_restart_remote_tunnel(self, *, restart: bool = False, silent: bool = False) -> None:
         if not self.remote_bridge.running:
             self._toggle_remote_server(True)
             if not self.remote_bridge.running:
@@ -5093,8 +5490,9 @@ class AITeamChatApp:
             def _done() -> None:
                 self._remote_tunnel_busy = False
                 if err:
-                    notify(self.root, err, kind="danger", duration=4500)
-                else:
+                    if not silent:
+                        notify(self.root, err, kind="danger", duration=4500)
+                elif not silent:
                     notify(self.root, f"外网公网隧道已开启（{kind}）：{origin}", kind="success", duration=3500)
                 if self.active_page == "remote":
                     self._render_remote_page()

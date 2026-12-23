@@ -276,6 +276,10 @@ class AppSettings:
     remote_enabled: bool = False
     remote_port: int = 18765
     remote_prefix: str = ""
+    remote_custom_url: str = ""
+    remote_ssh_target: str = ""
+    remote_ssh_key: str = ""
+    remote_ssh_remote_port: int = 18765
     composer_height: int = 168
     claude_interactive_migrated: bool = False
     engines: dict[str, EngineConfig] = field(default_factory=dict)
@@ -338,6 +342,7 @@ class AppSettings:
         if cl.backend not in ("interactive", "cli"):
             cl.backend = "interactive"
         self.composer_height = max(112, min(520, int(self.composer_height or 168)))
+        self.remote_ssh_remote_port = max(1, min(65535, int(self.remote_ssh_remote_port or 18765)))
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

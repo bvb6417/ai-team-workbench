@@ -44,7 +44,12 @@ except Exception:  # pragma: no cover
 
 from .models import TrustedDevice, now_iso
 from .paths import get_data_dir
-from .remote_tunnel import RemoteTunnelBridge, local_lan_ips
+from .remote_tunnel import (
+    RemoteTunnelBridge,
+    local_lan_ips,
+    normalize_custom_remote_origin,
+    verify_tunnel_ping,
+)
 from .tts_engine import DEFAULT_RATE, DEFAULT_VOICE, EdgeTtsEngine
 
 
@@ -645,6 +650,10 @@ class MobileRemoteBridge:
         get_proxy_url: Callable[[], str] | None = None,
         prefix: str = "",
         port: int = 18765,
+        custom_remote_url: str = "",
+        ssh_target: str = "",
+        ssh_key: str = "",
+        ssh_remote_port: int = 18765,
     ) -> None:
         self._get_bootstrap = get_bootstrap
         self._get_messages = get_messages
@@ -671,6 +680,16 @@ class MobileRemoteBridge:
         )
         self.requested_port = int(port or 18765)
         self.actual_port: int = 0
+        self.custom_remote_url: str = ""
+        self.ssh_target: str = ""
+        self.ssh_key: str = ""
+        self.ssh_remote_port: int = 18765
+        self.configure_custom_remote(
+            custom_remote_url=custom_remote_url,
+            ssh_target=ssh_target,
+            ssh_key=ssh_key,
+            ssh_remote_port=ssh_remote_port,
+        )
 
         self._lock = threading.Lock()
         self._server: _MobileHTTPServer | None = None
@@ -712,6 +731,41 @@ class MobileRemoteBridge:
     def running(self) -> bool:
         return self._server is not None and not self.stopping.is_set()
 
+    def configure_custom_remote(
+        self,
+        *,
+        custom_remote_url: str = "",
+        ssh_target: str = "",
+        ssh_key: str = "",
+        ssh_remote_port: int = 18765,
+    ) -> None:
+        cleaned_url = ""
+        if (custom_remote_url or "").strip():
+            try:
+                cleaned_url = normalize_custom_remote_origin(custom_remote_url)
+            except ValueError:
+                cleaned_url = (custom_remote_url or "").strip().rstrip("/")
+        self.custom_remote_url = cleaned_url
+        self.ssh_target = (ssh_target or "").strip()
+        self.ssh_key = (ssh_key or "").strip().strip('"')
+        self.ssh_remote_port = max(1, min(65535, int(ssh_remote_port or 18765)))
+
+    @property
+    def has_custom_remote(self) -> bool:
+        return bool(self.custom_remote_url)
+
+    @property
+    def uses_custom_ssh(self) -> bool:
+        return bool(self.custom_remote_url and self.ssh_target)
+
+    def _join_origin_prefix(self, origin: str) -> str:
+        clean = (origin or "").rstrip("/")
+        if not clean:
+            return ""
+        if clean.endswith(self.prefix):
+            return clean
+        return f"{clean}{self.prefix}"
+
     def lan_base_url(self) -> str:
         if not self.running:
             return ""
@@ -719,9 +773,13 @@ class MobileRemoteBridge:
         return f"http://{ip}:{self.actual_port}{self.prefix}"
 
     def wan_base_url(self) -> str:
-        if not self.running or not self.tunnel.active:
+        if not self.running:
             return ""
-        return f"{self.tunnel.public_origin}{self.prefix}"
+        if self.tunnel.active:
+            return self._join_origin_prefix(self.tunnel.public_origin)
+        if self.custom_remote_url:
+            return self._join_origin_prefix(self.custom_remote_url)
+        return ""
 
     def refresh_pair_code(self) -> str:
         with self._lock:
@@ -793,14 +851,61 @@ class MobileRemoteBridge:
             except Exception:
                 pass
 
+    def _ping_path_for(self, origin: str) -> str:
+        base = self._join_origin_prefix(origin)
+        rel = base[len(origin.rstrip("/")):]
+        return f"{rel}/api/ping"
+
+    def test_custom_remote(self, timeout: float = 6.0) -> tuple[bool, str]:
+        if not self.running:
+            return False, "请先开启「手机 App 远程服务」后再测试"
+        if not self.custom_remote_url:
+            return False, "尚未配置自定义固定远程地址"
+        t0 = time.perf_counter()
+        ok = verify_tunnel_ping(
+            self.custom_remote_url,
+            self._ping_path_for(self.custom_remote_url),
+            timeout=timeout,
+        )
+        ms = round((time.perf_counter() - t0) * 1000)
+        if ok:
+            return True, f"外网固定地址连通正常（{ms} ms）：{self.wan_base_url()}"
+        return False, "暂时无法通过固定地址访问本机服务（请检查 DNS 解析、HTTPS 证书及反向转发是否已启动）"
+
     def start_tunnel(self) -> tuple[str, str]:
         if not self.running:
             self.start()
+        if self.custom_remote_url and self.ssh_target:
+            return self.tunnel.start_custom_ssh(
+                self.actual_port,
+                custom_origin=self.custom_remote_url,
+                ssh_target=self.ssh_target,
+                ssh_key=self.ssh_key,
+                remote_port=self.ssh_remote_port,
+                ping_path=self._ping_path_for(self.custom_remote_url),
+            )
+        if self.custom_remote_url:
+            ok, msg = self.test_custom_remote(timeout=6.0)
+            if not ok:
+                raise OSError(msg)
+            return self.custom_remote_url, "自定义固定地址"
         return self.tunnel.start(self.actual_port, ping_path=f"{self.prefix}/api/ping")
 
     def restart_tunnel(self) -> tuple[str, str]:
         if not self.running:
             self.start()
+        if self.custom_remote_url and self.ssh_target:
+            return self.tunnel.start_custom_ssh(
+                self.actual_port,
+                custom_origin=self.custom_remote_url,
+                ssh_target=self.ssh_target,
+                ssh_key=self.ssh_key,
+                remote_port=self.ssh_remote_port,
+                ping_path=self._ping_path_for(self.custom_remote_url),
+                replace=True,
+            )
+        if self.custom_remote_url:
+            return self.start_tunnel()
         return self.tunnel.start(self.actual_port, ping_path=f"{self.prefix}/api/ping", replace=True)
 
     def stop_tunnel(self) -> None:
