@@ -51,6 +51,271 @@ svg.ico{display:block;flex-shrink:0}
 .manual-box textarea{width:100%;height:82px;border:1px solid var(--border);border-radius:11px;padding:10px;font:12px/1.45 monospace;resize:none;outline:none;background:#FAFBFD}
 .manual-box textarea:focus{border-color:var(--green);background:#fff}
 
+/* ========== View 2A: WeChat-Style Recent Chats Home ========== */
+#home-view{flex:1;display:flex;flex-direction:column;height:100%;overflow:hidden;background:#F7F8FA}
+.home-topbar{
+  display:flex;align-items:center;gap:8px;padding:8px 10px 8px 14px;background:#F7F8FA;
+  border-bottom:1px solid rgba(0,0,0,.06);flex-shrink:0;min-height:54px;z-index:10;
+}
+.home-title-wrap{flex:1;min-width:0;display:flex;align-items:center;gap:8px}
+.home-title{font-size:17.5px;font-weight:700;color:var(--fg);letter-spacing:-.2px;white-space:nowrap}
+.home-run-chip{
+  font-size:11px;font-weight:700;color:#059669;background:#ECFDF5;border:1px solid #A7F3D0;
+  padding:2px 8px;border-radius:999px;display:inline-flex;align-items:center;gap:5px;white-space:nowrap;
+}
+.home-search-wrap{
+  padding:8px 12px;background:#F7F8FA;border-bottom:1px solid rgba(0,0,0,.04);flex-shrink:0;
+}
+.home-search-box{
+  display:flex;align-items:center;gap:7px;background:#FFFFFF;border:1px solid #E8EAEF;
+  border-radius:10px;padding:0 10px;height:36px;
+}
+.home-search-box:focus-within{border-color:#B7E4C7}
+.home-search-box input{
+  flex:1;min-width:0;border:0;outline:none;background:transparent;font:14px inherit;color:var(--fg);
+}
+.home-search-box input::placeholder{color:#9CA3AF}
+.home-search-clear{
+  border:0;background:transparent;color:#9CA3AF;padding:2px 4px;cursor:pointer;font-size:14px;line-height:1;
+}
+.home-body{
+  flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;background:#FFFFFF;
+}
+.home-list-pad{background:#FFFFFF;min-height:100%}
+.home-proj-body{background:#F7F8FA;padding:6px 6px 18px;min-height:100%}
+.home-ext-filters{
+  display:flex;gap:6px;padding:8px 12px;background:#FFFFFF;border-bottom:1px solid #F0F1F4;
+  flex-shrink:0;overflow-x:auto;
+}
+
+/* WeChat recent conversation item */
+.rc-item{
+  display:flex;align-items:center;gap:12px;padding:11px 14px;background:#FFFFFF;
+  position:relative;cursor:pointer;user-select:none;-webkit-user-select:none;
+  transition:background .08s ease;
+}
+.rc-item.pinned{background:#F7F9FB}
+.rc-item:active{background:#ECEEF2}
+.rc-item::after{
+  content:'';position:absolute;left:72px;right:0;bottom:0;height:1px;background:#F0F1F5;
+}
+.rc-item:last-child::after{display:none}
+.rc-av-wrap{position:relative;width:46px;height:46px;flex-shrink:0}
+.rc-av{
+  width:46px;height:46px;border-radius:10px;overflow:hidden;display:flex;
+  align-items:center;justify-content:center;color:#fff;font-size:15px;font-weight:700;
+  border:1px solid rgba(0,0,0,.05);background:#07C160;
+}
+.rc-av img{width:100%;height:100%;object-fit:cover;display:block}
+.rc-badge{
+  position:absolute;top:-5px;right:-6px;min-width:19px;height:19px;padding:0 5px;
+  border-radius:999px;background:#FA5151;color:#fff;font-size:11px;font-weight:700;
+  line-height:17px;text-align:center;border:1.5px solid #fff;
+  box-shadow:0 1px 4px rgba(250,81,81,.38);pointer-events:none;
+}
+.rc-run-dot{
+  position:absolute;right:-2px;bottom:-2px;width:13px;height:13px;border-radius:50%;
+  background:#07C160;border:2px solid #fff;box-shadow:0 0 0 0 rgba(7,193,96,.55);
+  animation:rcRunPulse 1.35s infinite ease-in-out;pointer-events:none;
+}
+@keyframes rcRunPulse{
+  0%,100%{box-shadow:0 0 0 0 rgba(7,193,96,.55)}
+  60%{box-shadow:0 0 0 5px rgba(7,193,96,0)}
+}
+.rc-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+.rc-row1{display:flex;align-items:center;gap:6px;min-width:0}
+.rc-title{
+  font-size:15.5px;font-weight:600;color:#181C24;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0;line-height:1.25;
+}
+.rc-time{
+  font-size:11.5px;color:#9CA3AF;flex-shrink:0;font-variant-numeric:tabular-nums;
+}
+.rc-row2{display:flex;align-items:center;gap:6px;min-width:0}
+.rc-prev{
+  flex:1;min-width:0;font-size:13px;color:#8A92A0;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;line-height:1.3;
+}
+.rc-prev.unread{color:#4B5563;font-weight:500}
+.rc-prev.running{color:#059669;font-weight:600}
+.rc-state-run{
+  display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-weight:700;
+  color:#059669;background:#ECFDF5;padding:1px 6px;border-radius:5px;flex-shrink:0;
+}
+.rc-proj{
+  font-size:10.5px;color:#6B7280;background:#F3F4F6;padding:1px 6px;border-radius:5px;
+  max-width:96px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0;
+}
+.rc-pin{
+  font-size:10px;color:#059669;background:#ECFDF5;padding:0 5px;border-radius:4px;
+  font-weight:700;flex-shrink:0;
+}
+
+/* Home bottom tabbar (WeChat-style) */
+.home-tabbar{
+  display:flex;align-items:stretch;background:#F7F8FA;border-top:1px solid rgba(0,0,0,.07);
+  padding:4px 0 max(4px, env(safe-area-inset-bottom));flex-shrink:0;height:56px;
+}
+.home-tab{
+  flex:1;border:0;background:transparent;display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:2px;cursor:pointer;color:#6B7280;
+  font:600 10.5px/1.1 inherit;position:relative;padding:2px 0;
+}
+.home-tab.on{color:var(--green)}
+.home-tab-ico{position:relative;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px}
+.home-tab-badge{
+  position:absolute;top:-4px;right:-10px;min-width:16px;height:16px;padding:0 4px;
+  border-radius:999px;background:#FA5151;color:#fff;font-size:10px;font-weight:700;
+  line-height:16px;text-align:center;
+}
+.home-tab-dot{
+  position:absolute;top:-1px;right:-4px;width:8px;height:8px;border-radius:50%;
+  background:#07C160;border:1.5px solid #F7F8FA;
+}
+
+/* Remote Host Files Browser (Home -> 文件 tab) */
+#home-fs-bar{
+  background:#FFFFFF;border-bottom:1px solid #ECEEF3;flex-shrink:0;
+  display:flex;flex-direction:column;
+}
+.fs-crumb-row{
+  display:flex;align-items:center;gap:4px;padding:6px 8px 6px 10px;min-height:40px;
+}
+.fs-up-btn{
+  border:1px solid #E5E7EB;background:#F8FAFC;color:#374151;border-radius:8px;
+  height:28px;padding:0 8px;font:600 12px/1 inherit;display:inline-flex;align-items:center;
+  gap:3px;cursor:pointer;flex-shrink:0;
+}
+.fs-up-btn:active{background:#E5E7EB}
+.fs-crumbs{
+  flex:1;min-width:0;display:flex;align-items:center;gap:2px;overflow-x:auto;
+  white-space:nowrap;-webkit-overflow-scrolling:touch;scrollbar-width:none;
+}
+.fs-crumbs::-webkit-scrollbar{display:none}
+.fs-crumb{
+  border:0;background:transparent;color:#4B5563;font:600 12.5px/1.2 inherit;
+  padding:4px 6px;border-radius:6px;cursor:pointer;flex-shrink:0;max-width:140px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.fs-crumb:active{background:#F3F4F6}
+.fs-crumb.cur{color:#111827;font-weight:700;background:#F3F4F6}
+.fs-crumb-sep{color:#C4C9D4;font-size:12px;flex-shrink:0;user-select:none}
+.fs-refresh-btn{
+  border:0;background:transparent;color:#6B7280;width:30px;height:30px;border-radius:8px;
+  display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;
+}
+.fs-refresh-btn:active{background:#F3F4F6;color:#111827}
+.fs-sort-row{
+  display:flex;align-items:center;gap:6px;padding:0 10px 7px;font-size:11.5px;
+}
+.fs-sort-chip{
+  border:1px solid #E5E7EB;background:#F9FAFB;color:#4B5563;border-radius:7px;
+  padding:3px 9px;font:600 11.5px/1.25 inherit;cursor:pointer;
+}
+.fs-sort-chip.on{background:#ECFDF5;border-color:#A7F3D0;color:#059669}
+.fs-count{margin-left:auto;font-size:11.5px;color:#9CA3AF;font-variant-numeric:tabular-nums}
+.fs-root-wrap{background:#F7F8FA;padding:10px 12px 24px;min-height:100%}
+.fs-sec-hd{
+  font-size:12px;font-weight:700;color:#6B7280;padding:4px 2px 8px;
+  display:flex;align-items:center;justify-content:space-between;
+}
+.fs-quick-grid{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:14px;
+}
+.fs-quick-card{
+  background:#FFFFFF;border:1px solid #EAECEF;border-radius:12px;padding:10px 11px;
+  display:flex;align-items:center;gap:10px;cursor:pointer;user-select:none;-webkit-user-select:none;
+  min-width:0;transition:background .08s ease;
+}
+.fs-quick-card:active{background:#F1F3F6}
+.fs-q-ico{
+  width:36px;height:36px;border-radius:10px;display:flex;align-items:center;justify-content:center;
+  flex-shrink:0;
+}
+.fs-q-ico.desktop{background:#EEF4FF;color:#2563EB}
+.fs-q-ico.downloads{background:#ECFDF5;color:#059669}
+.fs-q-ico.documents{background:#FEF3C7;color:#D97706}
+.fs-q-ico.home{background:#F3E8FF;color:#7C3AED}
+.fs-q-ico.project{background:#F0FDFA;color:#0D9488}
+.fs-q-meta{flex:1;min-width:0}
+.fs-q-name{font-size:13.5px;font-weight:700;color:#181C24;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fs-q-path{font-size:11px;color:#9CA3AF;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.fs-drive-list{
+  background:#FFFFFF;border:1px solid #EAECEF;border-radius:12px;overflow:hidden;
+}
+.fs-drive-row{
+  display:flex;align-items:center;gap:11px;padding:11px 12px;cursor:pointer;
+  position:relative;user-select:none;-webkit-user-select:none;
+}
+.fs-drive-row:active{background:#F3F4F6}
+.fs-drive-row + .fs-drive-row::before{
+  content:'';position:absolute;left:56px;right:0;top:0;height:1px;background:#F0F1F5;
+}
+.fs-drive-ico{
+  width:36px;height:36px;border-radius:10px;background:#F1F5F9;color:#334155;
+  display:flex;align-items:center;justify-content:center;font-size:12.5px;font-weight:800;
+  flex-shrink:0;letter-spacing:-.3px;
+}
+.fs-drive-main{flex:1;min-width:0}
+.fs-drive-top{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.fs-drive-name{font-size:14px;font-weight:600;color:#181C24;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fs-drive-cap{font-size:11.5px;color:#6B7280;flex-shrink:0;font-variant-numeric:tabular-nums}
+.fs-drive-bar{height:4px;border-radius:999px;background:#ECEFF4;overflow:hidden;margin-top:6px}
+.fs-drive-fill{height:100%;border-radius:999px;background:#07C160}
+.fs-drive-fill.warn{background:#D97706}
+.fs-drive-fill.hot{background:#DC2626}
+.fs-list{background:#FFFFFF;min-height:100%}
+.fs-row{
+  display:flex;align-items:center;gap:11px;padding:10px 10px 10px 14px;background:#FFFFFF;
+  position:relative;cursor:pointer;user-select:none;-webkit-user-select:none;min-height:56px;
+}
+.fs-row:active{background:#F1F3F6}
+.fs-row::after{
+  content:'';position:absolute;left:62px;right:0;bottom:0;height:1px;background:#F0F1F5;
+}
+.fs-row:last-child::after{display:none}
+.fs-row-ico{
+  width:36px;height:36px;border-radius:9px;display:flex;align-items:center;justify-content:center;
+  flex-shrink:0;font-size:10.5px;font-weight:800;letter-spacing:-.3px;color:#fff;
+}
+.fs-row-ico.dir{background:#FEF3C7;color:#D97706}
+.fs-row-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+.fs-row-name{
+  font-size:14.5px;font-weight:500;color:#181C24;line-height:1.3;
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
+  word-break:break-all;
+}
+.fs-row-sub{
+  font-size:11.5px;color:#9CA3AF;display:flex;align-items:center;gap:8px;
+  font-variant-numeric:tabular-nums;
+}
+.fs-dl-btn{
+  width:36px;height:36px;border:0;border-radius:9px;background:#F3F4F6;color:#374151;
+  display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex-shrink:0;
+}
+.fs-dl-btn:active{background:#DCFCE7;color:#059669}
+.fs-row-chev{color:#C4C9D4;flex-shrink:0;margin-right:4px}
+.fs-empty{padding:46px 24px;text-align:center;color:var(--muted);font-size:13.5px;line-height:1.6}
+.fs-err-box{padding:36px 20px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:12px}
+.fs-err-msg{font-size:13.5px;color:#B91C1C;line-height:1.5}
+.fc-zip{background:#7C3AED}.fc-media{background:#DB2777}.fc-app{background:#0284C7}
+
+/* Back button with unread counter in chat view */
+.back-btn{
+  border:0;background:transparent;color:#181C24;display:inline-flex;align-items:center;
+  gap:2px;height:38px;padding:0 6px 0 2px;border-radius:10px;cursor:pointer;flex-shrink:0;
+}
+.back-btn:active{background:#F1F3F6}
+.back-unread{
+  min-width:19px;height:19px;padding:0 5px;border-radius:999px;background:#E5E7EB;
+  color:#1F2937;font-size:11.5px;font-weight:700;line-height:19px;text-align:center;
+}
+.back-unread.has-red{background:#FA5151;color:#fff}
+.conv-badge-inline{
+  min-width:18px;height:18px;padding:0 5px;border-radius:999px;background:#FA5151;
+  color:#fff;font-size:10.5px;font-weight:700;line-height:18px;text-align:center;flex-shrink:0;
+}
+
 /* ========== View 2: Main Chat Workbench ========== */
 #chat-view{flex:1;display:flex;flex-direction:column;height:100%;overflow:hidden;position:relative}
 header.topbar{
@@ -71,6 +336,7 @@ header.topbar{
 }
 .conn-dot{width:6px;height:6px;border-radius:50%;background:currentColor}
 .conn-pill.wan{background:#EEF4FF;color:#1D4ED8}
+.conn-pill.p2p{background:#ECFDF5;color:#059669}
 .conn-pill.warn{background:#FEF3C7;color:#B45309}
 .conn-pill.err{background:#FEE2E2;color:#B91C1C}
 
@@ -149,8 +415,9 @@ header.topbar{
 
 /* Download & Upload progress bars */
 #dl-bar{
+  position:fixed;top:54px;left:0;right:0;z-index:28;
   background:#ECFDF5;border-bottom:1px solid #A7F3D0;padding:7px 14px;font-size:12px;color:#065F46;
-  display:flex;flex-direction:column;gap:5px;flex-shrink:0;z-index:9;
+  display:flex;flex-direction:column;gap:5px;box-shadow:0 3px 10px rgba(0,0,0,.08);
 }
 #dl-bar.err{background:#FEF2F2;border-bottom-color:#FECACA;color:#B91C1C}
 .dl-track{height:4px;background:rgba(6,95,70,.14);border-radius:999px;overflow:hidden}
@@ -425,6 +692,9 @@ header.topbar{
 .img-loading{font-size:11.5px;color:#8A92A0;padding:24px 18px;text-align:center;line-height:1.45}
 .img-loading.retry{color:#0A7CFF;font-weight:600;cursor:pointer}
 .img-loading.missing{color:#9CA3AF;cursor:pointer}
+
+.tl-preview.img-slot{margin:4px 0 7px 20px;max-width:calc(100% - 20px);min-height:88px}
+.tl-preview .chat-img{max-width:min(168px,100%);max-height:112px;object-fit:contain}
 
 /* Floating Jump-to-Bottom Button */
 #btn-scroll-bottom{
@@ -900,13 +1170,85 @@ header.topbar{
     </div>
   </div>
 
-  <!-- View 2: Main Chat Workbench -->
+  <div id="dl-bar" class="hidden">
+    <span id="dl-text">正在下载…</span>
+    <div class="dl-track"><div id="dl-fill"></div></div>
+  </div>
+
+  <!-- View 2A: WeChat-Style Recent Messages Home -->
+  <div id="home-view" class="hidden">
+    <header class="home-topbar">
+      <div class="home-title-wrap">
+        <span class="home-title" id="home-title">AI 员工群</span>
+        <span class="home-run-chip hidden" id="home-run-chip"><span class="pulse-dot"></span><span id="home-run-txt">运行中</span></span>
+      </div>
+      <span class="conn-pill" id="home-conn-pill"><span class="conn-dot"></span><span id="home-conn-text">连接中</span></span>
+      <button class="icon-btn" id="btn-home-new" title="新建对话" aria-label="新建对话">
+        <svg class="ico" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-home-info" title="连接与通知设置" aria-label="设置">
+        <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+    </header>
+
+    <div class="home-search-wrap">
+      <div class="home-search-box">
+        <svg class="ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#9CA3AF" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="home-search" type="search" placeholder="搜索对话、项目或消息内容…">
+        <button id="home-search-clear" class="home-search-clear hidden" type="button" aria-label="清空">✕</button>
+      </div>
+    </div>
+
+    <div class="home-ext-filters hidden" id="home-ext-filters">
+      <button class="ext-chip on" data-eng="all">全部</button>
+      <button class="ext-chip" data-eng="codex">Codex</button>
+      <button class="ext-chip" data-eng="antigravity">Antigravity</button>
+      <button class="ext-chip" data-eng="claude">Claude</button>
+      <button class="ext-chip" id="btn-home-ext-refresh" style="margin-left:auto">刷新</button>
+    </div>
+
+    <div id="home-fs-bar" class="hidden"></div>
+
+    <div class="home-body" id="home-body"></div>
+
+    <nav class="home-tabbar" aria-label="主导航">
+      <button class="home-tab on" id="htab-recent" type="button">
+        <span class="home-tab-ico">
+          <svg class="ico" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
+          <span class="home-tab-badge hidden" id="htab-unread-badge">0</span>
+        </span>
+        <span>消息</span>
+      </button>
+      <button class="home-tab" id="htab-projects" type="button">
+        <span class="home-tab-ico">
+          <svg class="ico" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          <span class="home-tab-dot hidden" id="htab-run-dot"></span>
+        </span>
+        <span>项目</span>
+      </button>
+      <button class="home-tab" id="htab-files" type="button">
+        <span class="home-tab-ico">
+          <svg class="ico" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="6" rx="2"/><rect x="2" y="14" width="20" height="6" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg>
+        </span>
+        <span>文件</span>
+      </button>
+      <button class="home-tab" id="htab-external" type="button">
+        <span class="home-tab-ico">
+          <svg class="ico" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        </span>
+        <span>本机 CLI</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- View 2B: Main Chat Workbench -->
   <div id="chat-view" class="hidden">
     <header class="topbar">
-      <button class="icon-btn" id="btn-drawer" title="项目与对话">
-        <svg class="ico" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>
+      <button class="back-btn" id="btn-back-home" title="返回最近消息" aria-label="返回">
+        <svg class="ico" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        <span class="back-unread hidden" id="back-unread"></span>
       </button>
-      <div class="hdr-mid">
+      <div class="hdr-mid" id="chat-hdr-mid">
         <div class="hdr-title" id="hdr-title">AI 员工群</div>
         <div class="hdr-sub" id="hdr-sub">加载中…</div>
       </div>
@@ -919,11 +1261,6 @@ header.topbar{
         <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
       </button>
     </header>
-
-    <div id="dl-bar" class="hidden">
-      <span id="dl-text">正在下载…</span>
-      <div class="dl-track"><div id="dl-fill"></div></div>
-    </div>
 
     <div id="voice-bar" class="hidden">
       <div class="vb-left">
@@ -1020,6 +1357,18 @@ header.topbar{
       <button class="icon-btn" id="btn-close-info">✕</button>
     </div>
     <div id="info-host-box"></div>
+    <div style="height:12px"></div>
+    <div class="card-title" style="margin-bottom:6px">消息完成推送通知</div>
+    <div class="voice-cfg-box">
+      <div class="vc-row">
+        <label>AI 回复完成时弹出手机通知</label>
+        <button class="vc-switch on" id="nt-toggle" type="button" aria-label="切换完成通知"></button>
+      </div>
+      <div class="vc-row hidden" id="nt-perm-row">
+        <label style="color:#B45309">尚未授予系统通知权限</label>
+        <button class="btn primary sm" id="btn-nt-perm" type="button">立即授权</button>
+      </div>
+    </div>
     <div style="height:12px"></div>
     <div class="card-title" style="margin-bottom:6px">实时语音朗读设置</div>
     <div class="voice-cfg-box">
@@ -1200,6 +1549,8 @@ const B = window.AndroidBridge;
 let devInfo = {};
 let hostInfo = {};
 let state = {
+  view: 'pair', // 'pair' | 'home' | 'chat'
+  homeTab: 'recent', // 'recent' | 'projects' | 'external'
   userAvatar: '',
   projects: [],
   employees: [],
@@ -1219,6 +1570,26 @@ let state = {
   extLoading: false,
   collapsedProjects: {},
   collapsedExtProjects: {},
+  fs: {
+    path: '',
+    parent: '',
+    breadcrumbs: [{label: '主机', path: ''}],
+    quick: [],
+    drives: [],
+    items: [],
+    sort: 'name',
+    loading: false,
+    loadedRoot: false,
+    error: '',
+    totalCount: 0,
+    truncated: false,
+    pcName: '',
+    query: '',
+  },
+  notify: {
+    enabled: true,
+    perm_granted: true,
+  },
   voice: {
     enabled: false,
     voice: 'zh-CN-XiaoxiaoNeural',
@@ -1274,7 +1645,9 @@ function fmtBytes(n){
   if(!n || n < 0) return '';
   if(n < 1024) return n + ' B';
   if(n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1048576).toFixed(2) + ' MB';
+  if(n < 1073741824) return (n / 1048576).toFixed(2) + ' MB';
+  if(n < 1099511627776) return (n / 1073741824).toFixed(1) + ' GB';
+  return (n / 1099511627776).toFixed(2) + ' TB';
 }
 function haptic(){ try{ if(B && B.hapticTick) B.hapticTick(); }catch{} }
 
@@ -1393,6 +1766,7 @@ window.toggleProjectCollapse = function(projId){
   saveUiPrefJson('collapsed_projects_v1', state.collapsedProjects);
   haptic();
   renderDrawer();
+  renderHomeView();
 };
 window.toggleExtProjectCollapse = function(encKey){
   const key = decodeURIComponent(encKey || '');
@@ -1401,6 +1775,7 @@ window.toggleExtProjectCollapse = function(encKey){
   saveUiPrefJson('collapsed_ext_projects_v1', state.collapsedExtProjects);
   haptic();
   renderExternalDrawer();
+  renderHomeView();
 };
 function toggleAllProjectsCollapse(){
   haptic();
@@ -1410,12 +1785,14 @@ function toggleAllProjectsCollapse(){
     for(const g of list) state.collapsedExtProjects[extProjectKey(g)] = anyExpanded;
     saveUiPrefJson('collapsed_ext_projects_v1', state.collapsedExtProjects);
     renderExternalDrawer();
+    renderHomeView();
   } else {
     const list = state.projects || [];
     const anyExpanded = list.some(p => !isProjectCollapsed(p));
     for(const p of list) state.collapsedProjects[p.id] = anyExpanded;
     saveUiPrefJson('collapsed_projects_v1', state.collapsedProjects);
     renderDrawer();
+    renderHomeView();
   }
 }
 function getConvCacheEntry(convId){
@@ -1471,11 +1848,12 @@ window.onCachedImgError = function(el){
   if(!curSrc || !curSrc.includes('__imgcache__')) return;
   el.dataset.fbDone = '1';
   const p = el.dataset.path || '';
+  const cid = el.dataset.convid || state.activeConvId || '';
   if(!p || !B || !B.readCachedImageDataUri) return;
   try{
-    const uri = B.readCachedImageDataUri(p, state.activeConvId || '');
+    const uri = B.readCachedImageDataUri(p, cid);
     if(uri){
-      imgCache.set(state.activeConvId + '|' + p, uri);
+      imgCache.set(cid + '|' + p, uri);
       el.src = uri;
     }
   }catch{}
@@ -1494,8 +1872,12 @@ function fetchAuthImg(path, convId, opts){
   if(!force && imgInFlight.has(flightKey)) return imgInFlight.get(flightKey);
   const p = new Promise(resolve => {
     const id = 'img_' + (++apiSeq);
+    if(opts && typeof opts.onProgress === 'function'){
+      imgProgressWaiters.set(id, opts.onProgress);
+    }
     imgWaiters.set(id, res => {
       imgInFlight.delete(flightKey);
+      imgProgressWaiters.delete(id);
       if(res && res.url){
         imgCache.set(key, res.url);
         if(full) imgFullCache.set(key, res.url);
@@ -1514,10 +1896,19 @@ function fetchAuthImg(path, convId, opts){
   return p;
 }
 
+const imgProgressWaiters = new Map();
+window.__onImageProgress = function(reqId, done, total, bps, isP2p){
+  const cb = imgProgressWaiters.get(reqId);
+  if(cb){
+    try{ cb(done, total, bps, !!isP2p); }catch{}
+  }
+};
+
 window.__onImageFetched = function(reqId, dataUri, code, errMsg){
   const fn = imgWaiters.get(reqId);
   if(fn){
     imgWaiters.delete(reqId);
+    imgProgressWaiters.delete(reqId);
     const url = dataUri || '';
     const c = (typeof code === 'number') ? code : (url ? 200 : 0);
     fn({url, code: c, error: errMsg || ''});
@@ -1546,10 +1937,206 @@ window.__onPairProgress = function(raw){
 };
 
 window.__onAppResume = function(){
-  if($('chat-view').classList.contains('hidden')) return;
-  if(state.activeConvId) refreshActiveConversationSilent();
-  else loadBootstrap(true);
+  if(state.view === 'pair') return;
+  loadBootstrap(false);
+  if(state.view === 'chat' && state.activeConvId){
+    markConvRead(state.activeConvId, true);
+    refreshActiveConversationSilent();
+  }
 };
+
+window.__onNotifyState = function(raw){
+  try{
+    const cfg = JSON.parse(raw || '{}');
+    state.notify = Object.assign({}, state.notify, cfg);
+    syncNotifyUi();
+  }catch{}
+};
+
+window.__onOpenConvFromNotification = function(convId){
+  if(!convId) return;
+  if(state.view === 'pair'){
+    if(hostInfo && hostInfo.paired){
+      enterHomeView(convId);
+    }
+    return;
+  }
+  openConversationFromHome(convId);
+};
+
+function syncNotifyUi(){
+  const t1 = $('nt-toggle'), prow = $('nt-perm-row');
+  if(t1) t1.classList.toggle('on', !!state.notify.enabled);
+  if(prow) prow.classList.toggle('hidden', !(state.notify.enabled && state.notify.perm_granted === false));
+}
+
+function pushNotifyConfig(patch){
+  state.notify = Object.assign({}, state.notify, patch || {});
+  syncNotifyUi();
+  try{
+    if(B && B.setNotifyConfig){
+      B.setNotifyConfig(!!state.notify.enabled, false);
+    }
+    if(B && B.getNotifyConfig){
+      state.notify = Object.assign({}, state.notify, JSON.parse(B.getNotifyConfig() || '{}'));
+      syncNotifyUi();
+    }
+  }catch{}
+}
+
+function findConvMeta(convId){
+  if(!convId) return null;
+  for(const p of state.projects){
+    for(const c of (p.conversations || [])){
+      if(c.id === convId) return {proj: p, conv: c};
+    }
+  }
+  return null;
+}
+
+function getAllFlatConversations(){
+  const list = [];
+  for(const p of state.projects){
+    for(const c of (p.conversations || [])){
+      list.push(Object.assign({}, c, {project_name: c.project_name || p.name || '', project_id: c.project_id || p.id || ''}));
+    }
+  }
+  list.sort((a, b) => {
+    const pa = a.pinned ? 1 : 0, pb = b.pinned ? 1 : 0;
+    if(pa !== pb) return pb - pa;
+    const ta = String(a.last_ts || a.updated_at || '');
+    const tb = String(b.last_ts || b.updated_at || '');
+    if(ta !== tb) return tb.localeCompare(ta);
+    return String(b.id || '').localeCompare(String(a.id || ''));
+  });
+  return list;
+}
+
+function getConvUnreadCount(c){
+  if(!c || !c.id) return 0;
+  if(state.view === 'chat' && state.activeConvId === c.id) return 0;
+  return Math.max(0, Number(c.unread || 0));
+}
+
+function getTotalUnreadCount(excludeConvId){
+  let total = 0;
+  for(const p of state.projects){
+    for(const c of (p.conversations || [])){
+      if(excludeConvId && c.id === excludeConvId) continue;
+      total += getConvUnreadCount(c);
+    }
+  }
+  return total;
+}
+
+function syncBootstrapCacheUnread(convId, unreadVal){
+  const boot = diskReadJson('bootstrap');
+  if(!boot || !Array.isArray(boot.projects)) return;
+  let changed = false;
+  for(const p of boot.projects){
+    for(const c of (p.conversations || [])){
+      if(c.id === convId && Number(c.unread || 0) !== unreadVal){
+        c.unread = unreadVal;
+        changed = true;
+      }
+    }
+  }
+  if(changed) diskWriteJson('bootstrap', boot);
+}
+
+function markConvRead(convId, syncServer){
+  if(!convId) return;
+  const hit = findConvMeta(convId);
+  const c = hit ? hit.conv : null;
+  const hadUnread = c ? (Number(c.unread || 0) > 0) : true;
+  if(c){
+    c.unread = 0;
+    c._sseTouchedAt = Date.now();
+  }
+  syncBootstrapCacheUnread(convId, 0);
+  try{ if(B && B.cancelConvNotification) B.cancelConvNotification(convId); }catch{}
+  updateUnreadIndicators();
+  renderHomeView();
+  renderDrawer();
+  if(syncServer !== false && hadUnread){
+    callApi('POST', 'api/conversations/' + encodeURIComponent(convId) + '/read', {}).catch(() => {});
+  }
+}
+
+function syncNativeRunningState(){
+  const running = [];
+  for(const p of state.projects){
+    for(const c of (p.conversations || [])){
+      if(c.busy) running.push(c);
+    }
+  }
+  const chip = $('home-run-chip'), txt = $('home-run-txt'), dot = $('htab-run-dot');
+  if(chip && txt){
+    if(running.length > 0){
+      chip.classList.remove('hidden');
+      txt.textContent = running.length === 1 ? '1 个运行中' : `${running.length} 个运行中`;
+    } else {
+      chip.classList.add('hidden');
+    }
+  }
+  if(dot) dot.classList.toggle('hidden', running.length === 0);
+  try{
+    if(B && B.syncRunningConversations){
+      const sum = running.length === 1
+        ? `${running[0].title || '对话'} 正在回复中，完成后将通知你`
+        : (running.length > 1 ? `有 ${running.length} 个对话正在回复中，完成后将通知你` : '');
+      B.syncRunningConversations(running.length, sum);
+    }
+  }catch{}
+}
+
+function updateUnreadIndicators(){
+  const total = getTotalUnreadCount('');
+  const badge = $('htab-unread-badge');
+  if(badge){
+    if(total > 0){
+      badge.textContent = total > 99 ? '99+' : String(total);
+      badge.classList.remove('hidden');
+    } else {
+      badge.classList.add('hidden');
+    }
+  }
+  const backBadge = $('back-unread');
+  if(backBadge){
+    const otherUnread = getTotalUnreadCount(state.view === 'chat' ? state.activeConvId : '');
+    if(otherUnread > 0){
+      backBadge.textContent = otherUnread > 99 ? '99+' : String(otherUnread);
+      backBadge.classList.remove('hidden');
+      backBadge.classList.add('has-red');
+    } else {
+      backBadge.classList.add('hidden');
+      backBadge.classList.remove('has-red');
+    }
+  }
+  syncNativeRunningState();
+}
+
+function stripPreviewText(raw){
+  let s = String(raw || '').trim();
+  if(!s) return '';
+  const sp = splitVoiceReply(s);
+  if(sp.isVoice && sp.fullText) s = sp.fullText;
+  else if(sp.isVoice && sp.voiceText) s = sp.voiceText;
+  return s.replace(/```[\s\S]*?```/g, ' [代码] ')
+    .replace(/!?\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[#*_~>`]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+}
+
+function syncUiContextNative(){
+  try{
+    if(B && B.setUiContext){
+      B.setUiContext(state.view, state.view === 'chat' ? (state.activeConvId || '') : '');
+    }
+  }catch{}
+}
 
 function loadFailedMsgs(convId){
   if(!convId) return [];
@@ -1603,12 +2190,12 @@ window.__onStreamState = function(mode){
   updateConnPill(mode);
   if(mode === 'revoked'){
     showPairView('该手机设备的信任权限已被电脑端吊销。', 'err');
-  } else if(mode === 'lan' || mode === 'wan' || mode === 'connected'){
+  } else if(mode === 'lan' || mode === 'wan' || mode === 'p2p' || mode === 'connected'){
     lastSseTs = Date.now();
     if(!lastBootstrapOkTs || (Date.now() - lastBootstrapOkTs) > 15000){
       loadBootstrap(false);
     }
-    if(state.activeConvId){
+    if(state.view === 'chat' && state.activeConvId){
       refreshActiveConversationSilent();
       autoRetryFailedMessages();
     }
@@ -1699,8 +2286,133 @@ window.__onStreamEvent = function(evType, raw){
     return;
   }
   const cid = data.conversation_id;
-  if(cid !== state.activeConvId){
-    if(evType === 'message_done' || evType === 'message_start') loadBootstrap(false);
+  const hitMeta = findConvMeta(cid);
+  const metaConv = hitMeta ? hitMeta.conv : null;
+
+  // Keep Home recent-chat cards & red unread badges in real-time sync for EVERY conversation
+  if(evType === 'conv_read'){
+    if(metaConv){
+      metaConv._sseTouchedAt = Date.now();
+      metaConv.unread = Math.max(0, Number(data.unread || 0));
+    }
+    if(cid){
+      syncBootstrapCacheUnread(cid, Math.max(0, Number(data.unread || 0)));
+      try{ if(B && B.cancelConvNotification) B.cancelConvNotification(cid); }catch{}
+    }
+    updateUnreadIndicators();
+    renderHomeView();
+    renderDrawer();
+    return;
+  }
+  if(evType === 'conv_status' && metaConv){
+    metaConv._sseTouchedAt = Date.now();
+    metaConv.busy = !!data.busy;
+    metaConv.status_text = String(data.status_text || '');
+    if(metaConv.status_text) metaConv.preview = metaConv.status_text;
+    else if(metaConv.last_preview) metaConv.preview = metaConv.last_preview;
+    renderHomeView();
+    renderDrawer();
+    syncNativeRunningState();
+    return;
+  }
+  if(evType === 'message_start' && data.message){
+    const m = data.message;
+    if(metaConv){
+      metaConv._sseTouchedAt = Date.now();
+      metaConv.last_ts = m.timestamp || metaConv.last_ts;
+      metaConv.updated_at = m.timestamp || metaConv.updated_at;
+      if(m.time_short) metaConv.time_short = m.time_short;
+      if(m.sender_type === 'agent'){
+        metaConv.busy = true;
+        if(Array.isArray(data.running_employee_ids)) metaConv.running_employee_ids = data.running_employee_ids;
+        if(Array.isArray(data.running_employee_names)) metaConv.running_employee_names = data.running_employee_names;
+        metaConv.last_employee_id = m.sender_id || metaConv.last_employee_id;
+        metaConv.last_employee_name = m.sender_name || metaConv.last_employee_name;
+        metaConv.status_text = data.status_text || `${m.sender_name || 'AI'} 正在回复…`;
+        metaConv.preview = metaConv.status_text;
+      } else if(m.sender_type === 'user'){
+        const ptxt = stripPreviewText(m.content || '') || (m.attachments && m.attachments.length ? '[附件]' : '');
+        metaConv.last_preview = `${m.sender_name || '我'}: ${ptxt}`;
+        metaConv.preview = metaConv.busy && metaConv.status_text ? metaConv.status_text : metaConv.last_preview;
+      }
+      renderHomeView();
+      renderDrawer();
+      syncNativeRunningState();
+    }
+  } else if(evType === 'message_done' && data.message){
+    const m = data.message;
+    const isRealAgentDone = m.sender_type === 'agent'
+      && (m.status === 'done' || m.status === 'error')
+      && String(m.content || '').trim() !== ''
+      && !['（无回复内容）', '（已停止生成）', '（已在处理中途接收实时插话）', 'No response requested.'].includes(String(m.content || '').trim());
+    const seqVal = Number(data.seq || m.seq || 0);
+    if(metaConv){
+      metaConv._sseTouchedAt = Date.now();
+      const sum = String(data.summary || '') || stripPreviewText(m.content || '');
+      const fullPrev = m.sender_type === 'system' ? sum : `${m.sender_name || 'AI'}: ${sum || '…'}`;
+      metaConv.last_preview = fullPrev;
+      metaConv.preview = fullPrev;
+      metaConv.last_ts = m.timestamp || metaConv.last_ts;
+      metaConv.updated_at = m.timestamp || metaConv.updated_at;
+      if(m.time_short) metaConv.time_short = m.time_short;
+      if(Array.isArray(data.running_employee_ids)){
+        metaConv.running_employee_ids = data.running_employee_ids;
+        metaConv.busy = data.running_employee_ids.length > 0;
+      }
+      if(Array.isArray(data.running_employee_names)) metaConv.running_employee_names = data.running_employee_names;
+      if(!metaConv.busy) metaConv.status_text = '';
+      if(m.sender_type === 'agent'){
+        metaConv.last_employee_id = m.sender_id || metaConv.last_employee_id;
+        metaConv.last_employee_name = m.sender_name || metaConv.last_employee_name;
+      }
+      if(seqVal > 0){
+        metaConv.last_seq = Math.max(Number(metaConv.last_seq || 0), seqVal);
+        if(isRealAgentDone){
+          metaConv.last_done_agent_seq = Math.max(Number(metaConv.last_done_agent_seq || 0), seqVal);
+          if(!Array.isArray(metaConv.done_agent_seqs)) metaConv.done_agent_seqs = [];
+          if(!metaConv.done_agent_seqs.includes(seqVal)) metaConv.done_agent_seqs.push(seqVal);
+        }
+      }
+    }
+    if(isRealAgentDone){
+      const viewingThisChat = (state.view === 'chat' && cid === state.activeConvId);
+      if(viewingThisChat){
+        if(metaConv) metaConv.unread = 0;
+        syncBootstrapCacheUnread(cid, 0);
+        try{ if(B && B.cancelConvNotification) B.cancelConvNotification(cid); }catch{}
+        if(typeof data.unread !== 'number' || data.unread > 0){
+          callApi('POST', 'api/conversations/' + encodeURIComponent(cid) + '/read', {}).catch(() => {});
+        }
+      } else {
+        const nextUnread = (typeof data.unread === 'number')
+          ? Math.max(0, data.unread)
+          : (metaConv ? (Number(metaConv.unread || 0) + 1) : 1);
+        if(metaConv) metaConv.unread = nextUnread;
+        syncBootstrapCacheUnread(cid, nextUnread);
+      }
+      updateUnreadIndicators();
+    }
+    renderHomeView();
+    renderDrawer();
+    syncNativeRunningState();
+  } else if(evType === 'batch_done'){
+    if(metaConv){
+      metaConv._sseTouchedAt = Date.now();
+      metaConv.busy = false;
+      metaConv.running_employee_ids = [];
+      metaConv.running_employee_names = [];
+      metaConv.status_text = '';
+      if(metaConv.last_preview) metaConv.preview = metaConv.last_preview;
+      renderHomeView();
+      renderDrawer();
+      syncNativeRunningState();
+    }
+  }
+
+  if(state.view !== 'chat' || cid !== state.activeConvId){
+    if(!metaConv && (evType === 'message_done' || evType === 'message_start' || evType === 'batch_done')){
+      loadBootstrap(false);
+    }
     return;
   }
   if(evType === 'queue_updated'){
@@ -1715,6 +2427,7 @@ window.__onStreamEvent = function(evType, raw){
     updateConvCacheFromState();
     renderMessages(false);
     updateSendButton();
+    renderQueueBar();
   } else if(evType === 'message_delta'){
     const m = state.messages.find(x => x.id === data.message_id);
     if(m){
@@ -1750,6 +2463,7 @@ window.__onStreamEvent = function(evType, raw){
     updateConvCacheFromState();
     renderMessages(false);
     updateSendButton();
+    renderQueueBar();
   } else if(evType === 'batch_done'){
     state.busy = false;
     state.runningEmployeeIds = [];
@@ -1834,21 +2548,42 @@ window.__onAndroidBack = function(){
   if($('lightbox').classList.contains('show')){ closeLightbox(); return true; }
   if($('info-modal').classList.contains('show')){ $('info-modal').classList.remove('show'); return true; }
   if($('drawer').classList.contains('show')){ toggleDrawer(false); return true; }
+  if(state.view === 'chat'){ showHomeView(); return true; }
+  if(state.view === 'home' && state.homeTab === 'files' && state.fs.path){
+    loadHostDir(state.fs.parent || '');
+    return true;
+  }
+  if(state.view === 'home' && state.homeTab !== 'recent'){ switchHomeTab('recent'); return true; }
   return false;
 };
 
-window.__onDownloadProgress = function(name, done, total, phase){
+let dlPeak = 0, dlAt = 0, dlBytes = 0, dlSpeed = "", dlRoute = "";
+window.__onDownloadProgress = function(name, done, total, phase, route){
   const bar = $('dl-bar'), txt = $('dl-text'), fill = $('dl-fill');
   if(dlHideTimer){ clearTimeout(dlHideTimer); dlHideTimer = null; }
   bar.classList.remove('hidden', 'err');
   if(phase === 'start'){
     txt.textContent = '正在准备下载：' + name;
-    fill.style.width = '12%';
+    dlPeak = dlBytes = 0;
+    dlAt = Date.now();
+    dlSpeed = dlRoute = "";
+    fill.style.width = '0%';
   } else if(phase === 'progress'){
-    const pct = total > 0 ? Math.min(99, Math.round(done * 100 / total)) : 55;
+    const pct = total > 0 ? Math.min(99, Math.floor(done * 100 / total)) : 0;
+    dlPeak = Math.max(dlPeak, pct);
     const sz = total > 0 ? `${fmtBytes(done)} / ${fmtBytes(total)} (${pct}%)` : fmtBytes(done);
-    txt.textContent = `正在下载 ${name} · ${sz}`;
-    fill.style.width = pct + '%';
+    txt.textContent = pct < dlPeak ? `重试中 ${name} · 已重新接收 ${fmtBytes(done)}` : `正在下载 ${name} · ${sz}`;
+    const now = Date.now();
+    if(dlRoute && dlRoute !== route || done < dlBytes){
+      dlAt = now; dlBytes = done; dlSpeed = "";
+    }
+    dlRoute = route || "";
+    if(now - dlAt >= 650){
+      dlSpeed = fmtBytes((done-dlBytes)*1000/(now-dlAt)) + "/s";
+      dlAt = now; dlBytes = done;
+    }
+    txt.textContent = [dlRoute, dlSpeed, txt.textContent].filter(Boolean).join(" · ");
+    fill.style.width = dlPeak + '%';
   } else if(phase === 'done'){
     txt.textContent = `下载完成：${name} (${fmtBytes(done)})`;
     fill.style.width = '100%';
@@ -1944,7 +2679,7 @@ function applyTimelineEvent(timeline, ev){
         if(timeline[i].kind === 'tool' && timeline[i].id === tid){ target = timeline[i]; break; }
       }
     }
-    if(!target){
+    if(!target && !ev.name){
       for(let i = timeline.length - 1; i >= 0; i--){
         if(timeline[i].kind === 'tool' && timeline[i].status === 'running'){ target = timeline[i]; break; }
       }
@@ -2144,6 +2879,43 @@ function buildEffectiveTimelineSegs(m){
   return effSegs;
 }
 
+const readTools = new Set(['read','read_file','readfile','view_file','view_image','imageview','image_view','read_image']);
+function renderReadPreview(seg, domId){
+  if(seg.status !== 'done' || !readTools.has(String(seg.name || '').toLowerCase())) return '';
+  const path = cleanLinkPath(String(seg.detail || '').split(/\r?\n/,1)[0]);
+  if(!IMG_EXT.test(path) || /^(?:[a-z]+:\/\/|[\\/]{2})/i.test(path)) return '';
+  const cached = imgCache.get(state.activeConvId + '|' + path);
+  return '<div id="' + domId + '_preview" class="tl-preview img-slot' + (cached?' loaded':'') + '">' +
+    (cached ? '' : '<span class="img-loading" onclick="loadReadPreview(this.parentNode)">图片加载中…</span>') +
+    '<img class="chat-img' + (cached?'':' hidden') + '" data-path="' + escHtml(path) +
+    '" alt="' + escHtml(baseName(path)) + '"' + (cached?' src="' + escHtml(cached) + '"':'') +
+    ' onerror="onCachedImgError(this)" onclick="if(lpFired){lpFired=false;return;}openLightboxByPath(this.dataset.path)"></div>';
+}
+
+function loadReadPreview(slot){
+  if(slot.isConnected && !slot.classList.contains('loaded')){
+    retrySlotImage(slot.id, encodeURIComponent(slot.querySelector('img').dataset.path));
+  }
+}
+
+// Only request thumbnails close to the viewport. Streaming updates replace the process DOM.
+const previewObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+  for(const entry of entries){
+    if(entry.isIntersecting){
+      previewObserver.unobserve(entry.target);
+      loadReadPreview(entry.target);
+    }
+  }
+}, {rootMargin:'160px'}) : null;
+
+function observeReadPreviews(){
+  if(previewObserver) previewObserver.disconnect();
+  document.querySelectorAll('.tl-preview:not(.loaded) .img-loading:not(.retry):not(.missing)').forEach(label => {
+    if(previewObserver) previewObserver.observe(label.parentNode);
+    else loadReadPreview(label.parentNode);
+  });
+}
+
 function renderProcessBlockInner(m, processSegs, hasFinalOutput){
   const isStreaming = m.status === 'streaming';
   const workSec = parseWorkSeconds(m.meta, m.timestamp, isStreaming);
@@ -2217,6 +2989,7 @@ function renderProcessBlockInner(m, processSegs, hasFinalOutput){
           `<span class="tl-target">${escHtml(target)}</span>` +
           `${chevHtml}</div>`
         );
+        items.push(renderReadPreview(seg, domId));
         if(hasDet){
           let detInner = '';
           if(detail) detInner += `<div>${escHtml(detail)}</div>`;
@@ -2270,6 +3043,7 @@ function rerenderProcessBlockOnly(mid){
   const hasFinalOutput = finalSegs.some(s => s.kind === 'text' && String(s.text || '').trim());
   if(!processSegs.length) return;
   wrap.innerHTML = renderProcessBlockInner(m, processSegs, hasFinalOutput);
+  observeReadPreviews();
   updateScrollBtn();
 }
 
@@ -2477,6 +3251,7 @@ function scheduleInPlaceStreamUpdate(msg){
     const imgs = [];
     const useTl = hasInlineTimeline(m);
     bodyEl.innerHTML = renderMessageBodyInner(m, imgs);
+    observeReadPreviews();
     if(useTl){
       if(toolEl) toolEl.classList.add('hidden');
       const detEl = $('mdetail_' + m.id);
@@ -2555,14 +3330,21 @@ async function refreshActiveConversationSilent(){
 }
 
 function updateConnPill(mode){
-  const p = $('conn-pill'), t = $('conn-text');
-  p.className = 'conn-pill';
-  if(mode === 'lan'){ t.textContent = '局域网'; }
-  else if(mode === 'wan'){ t.textContent = '公网'; p.classList.add('wan'); }
-  else if(mode === 'connected'){ t.textContent = '已连接'; }
-  else if(mode === 'reconnecting'){ t.textContent = '重连中'; p.classList.add('warn'); }
-  else if(mode === 'revoked'){ t.textContent = '已吊销'; p.classList.add('err'); }
-  else { t.textContent = '离线'; p.classList.add('warn'); }
+  const pairs = [
+    [$('conn-pill'), $('conn-text')],
+    [$('home-conn-pill'), $('home-conn-text')],
+  ];
+  for(const [p, t] of pairs){
+    if(!p || !t) continue;
+    p.className = 'conn-pill';
+    if(mode === 'lan'){ t.textContent = '局域网'; }
+    else if(mode === 'p2p'){ t.textContent = 'P2P 直连'; p.classList.add('p2p'); }
+    else if(mode === 'wan'){ t.textContent = '公网'; p.classList.add('wan'); }
+    else if(mode === 'connected'){ t.textContent = '已连接'; }
+    else if(mode === 'reconnecting'){ t.textContent = '重连中'; p.classList.add('warn'); }
+    else if(mode === 'revoked'){ t.textContent = '已吊销'; p.classList.add('err'); }
+    else { t.textContent = '离线'; p.classList.add('warn'); }
+  }
 }
 
 function setPairStatus(msg, cls){
@@ -2572,58 +3354,116 @@ function setPairStatus(msg, cls){
 }
 
 function showPairView(msg, cls){
+  state.view = 'pair';
+  syncUiContextNative();
   stopBusySync();
   clearAllInteractionUi();
   B.disconnectStream();
+  $('home-view').classList.add('hidden');
   $('chat-view').classList.add('hidden');
   $('pair-view').classList.remove('hidden');
   setPairStatus(msg || '', cls || '');
 }
 
-function hydrateFromDiskCache(){
+function showHomeView(){
+  if(state.activeConvId && $('input')){
+    saveDraft(state.activeConvId, $('input').value);
+  }
+  stopBusySync();
+  toggleDrawer(false);
+  state.view = 'home';
+  $('pair-view').classList.add('hidden');
+  $('chat-view').classList.add('hidden');
+  $('home-view').classList.remove('hidden');
+  syncUiContextNative();
+  renderHomeView();
+  updateUnreadIndicators();
+}
+
+function openConversationFromHome(convId){
+  if(!convId) return;
+  state.view = 'chat';
+  $('pair-view').classList.add('hidden');
+  $('home-view').classList.add('hidden');
+  $('chat-view').classList.remove('hidden');
+  selectConversation(convId);
+}
+
+function hydrateBootstrapFromCache(){
   const boot = diskReadJson('bootstrap');
   if(boot){
     state.userAvatar = boot.user_avatar || '';
     state.projects = boot.projects || [];
     state.employees = boot.employees || [];
+    renderHomeView();
     renderDrawer();
     renderMentionBar();
-  }
-  const last = diskReadJson('active_conv');
-  let target = (last && last.id) || (boot && boot.active_conv_id) || '';
-  if(!target && state.projects.length && (state.projects[0].conversations || []).length){
-    target = state.projects[0].conversations[0].id;
-  }
-  if(target){
-    const entry = getConvCacheEntry(target);
-    if(entry){
-      state.activeConvId = target;
-      if(B && B.setActiveConvForVoice) B.setActiveConvForVoice(target);
-      const c = entry.conversation || {};
-      $('hdr-title').textContent = c.title || '对话';
-      $('hdr-sub').textContent = c.project_name || 'AI 员工群';
-      state.boundEmployeeId = c.bound_employee_id || '';
-      state.queued = Array.isArray(c.queued) ? c.queued : [];
-      state.messages = mergeLocalPendingMessages(target, entry.messages.slice());
-      seedVoiceBaselineFromList(target, state.messages, false);
-      state.busy = false;
-      restoreDraft(target);
-      renderDrawer();
-      renderMessages(true);
-      updateSendButton();
-      renderQueueBar();
-      return true;
-    }
+    updateUnreadIndicators();
+    return true;
   }
   return false;
 }
 
+function enterHomeView(directConvId){
+  hydrateBootstrapFromCache();
+  if(directConvId){
+    state.view = 'chat';
+    $('pair-view').classList.add('hidden');
+    $('home-view').classList.add('hidden');
+    $('chat-view').classList.remove('hidden');
+    B.connectStream();
+    loadBootstrap(false);
+    selectConversation(directConvId);
+  } else {
+    showHomeView();
+    B.connectStream();
+    loadBootstrap(false);
+  }
+}
+
 function enterChatView(){
-  $('pair-view').classList.add('hidden');
-  $('chat-view').classList.remove('hidden');
-  const hydrated = hydrateFromDiskCache();
-  B.connectStream();
-  loadBootstrap(!hydrated);
+  let pendingCid = '';
+  try{
+    if(B && B.consumePendingOpenConvId) pendingCid = B.consumePendingOpenConvId() || '';
+  }catch{}
+  enterHomeView(pendingCid);
+}
+
+function mergeBootstrapProjects(newProjects, reqStartedAt){
+  const oldById = new Map();
+  for(const p of (state.projects || [])){
+    for(const c of (p.conversations || [])){
+      oldById.set(c.id, c);
+    }
+  }
+  for(const p of (newProjects || [])){
+    for(const c of (p.conversations || [])){
+      const old = oldById.get(c.id);
+      if(!old) continue;
+      const sseNewer = old._sseTouchedAt && old._sseTouchedAt >= reqStartedAt;
+      const seqNewer = Number(old.last_seq || 0) > Number(c.last_seq || 0);
+      if(sseNewer || seqNewer){
+        c._sseTouchedAt = old._sseTouchedAt;
+        c.busy = old.busy;
+        c.unread = old.unread;
+        c.running_employee_ids = old.running_employee_ids;
+        c.running_employee_names = old.running_employee_names;
+        c.status_text = old.status_text;
+        c.preview = old.preview;
+        c.last_preview = old.last_preview;
+        c.last_ts = old.last_ts;
+        c.time_short = old.time_short;
+        c.updated_at = old.updated_at;
+        c.last_seq = Math.max(Number(c.last_seq || 0), Number(old.last_seq || 0));
+        c.last_done_agent_seq = Math.max(Number(c.last_done_agent_seq || 0), Number(old.last_done_agent_seq || 0));
+        if(Array.isArray(old.done_agent_seqs)){
+          const mergedSet = new Set([...(Array.isArray(c.done_agent_seqs) ? c.done_agent_seqs : []), ...old.done_agent_seqs]);
+          c.done_agent_seqs = Array.from(mergedSet).sort((a, b) => a - b);
+        }
+      }
+    }
+  }
+  return newProjects || [];
 }
 
 async function loadBootstrap(openDefault){
@@ -2633,30 +3473,31 @@ async function loadBootstrap(openDefault){
     lastBootstrapOkTs = Date.now();
     diskWriteJson('bootstrap', data);
     state.userAvatar = data.user_avatar || '';
-    state.projects = data.projects || [];
+    state.projects = mergeBootstrapProjects(data.projects || [], reqStartedAt);
     state.employees = data.employees || [];
     if(data.tts && Array.isArray(data.tts.voices)) populateTtsVoiceOptions(data.tts.voices);
+    renderHomeView();
     renderDrawer();
     renderMentionBar();
-    if(openDefault || !state.activeConvId){
-      let target = state.activeConvId || data.active_conv_id || '';
+    updateUnreadIndicators();
+    if(state.view === 'chat' && state.activeConvId){
+      refreshActiveConversationSilent();
+    } else if(openDefault && state.view === 'chat' && !state.activeConvId){
+      let target = data.active_conv_id || '';
       if(!target && state.projects.length && state.projects[0].conversations.length){
         target = state.projects[0].conversations[0].id;
       }
       if(target) await selectConversation(target);
-    } else if(state.activeConvId){
-      // Already hydrated instantly from disk cache -> silently check for newer messages
-      refreshActiveConversationSilent();
     }
     if(Array.isArray(data.pending_interactions)){
       reconcilePendingInteractions(data.pending_interactions, {autoOpen: true, fetchedAt: reqStartedAt});
     }
   }catch(e){
     if(e.message !== 'UNAUTHORIZED'){
-      if(currentStreamMode !== 'lan' && currentStreamMode !== 'wan' && currentStreamMode !== 'connected'){
+      if(currentStreamMode !== 'lan' && currentStreamMode !== 'wan' && currentStreamMode !== 'p2p' && currentStreamMode !== 'connected'){
         updateConnPill('reconnecting');
       }
-      if(!state.messages.length) $('hdr-sub').textContent = '连接电脑中…';
+      if(state.view === 'chat' && !state.messages.length) $('hdr-sub').textContent = '连接电脑中…';
     }
   }
 }
@@ -2666,6 +3507,10 @@ async function selectConversation(convId){
   if(state.activeConvId && state.activeConvId !== convId){
     saveDraft(state.activeConvId, $('input').value);
   }
+  state.view = 'chat';
+  $('pair-view').classList.add('hidden');
+  $('home-view').classList.add('hidden');
+  $('chat-view').classList.remove('hidden');
   state.activeConvId = convId;
   state.queued = [];
   expandedFullReplies.clear();
@@ -2673,7 +3518,10 @@ async function selectConversation(convId){
   diskWriteJson('active_conv', {id: convId});
   toggleDrawer(false);
   restoreDraft(convId);
+  markConvRead(convId, true);
+  syncUiContextNative();
   renderDrawer();
+  renderHomeView();
 
   const cached = getConvCacheEntry(convId);
   if(cached){
@@ -2725,6 +3573,11 @@ async function selectConversation(convId){
     renderQueueBar();
     seedVoiceBaselineFromList(convId, mergedMsgs, true);
     saveConvCache(convId, c, mergedMsgs);
+    if(Number(c.unread || 0) > 0){
+      markConvRead(convId, true);
+    } else {
+      markConvRead(convId, false);
+    }
     if(newBusy) startBusySync(); else stopBusySync();
     // Clear collapsed flags for the conversation we just deliberately navigated into
     for(const ix of state.pendingInteractions){
@@ -2763,9 +3616,12 @@ function fileBadgeMeta(fname){
   if(['xls','xlsx','csv'].includes(ext)) return ['X', 'fc-xls'];
   if(['ppt','pptx'].includes(ext)) return ['P', 'fc-ppt'];
   if(ext === 'pdf') return ['PDF', 'fc-pdf'];
-  if(['md','markdown','txt'].includes(ext)) return ['MD', 'fc-md'];
+  if(['md','markdown','txt','log'].includes(ext)) return ['TXT', 'fc-md'];
   if(['png','jpg','jpeg','gif','webp','bmp','svg'].includes(ext)) return ['IMG', 'fc-img'];
-  if(['py','js','ts','java','json','html','css','sql','sh','ps1','yaml','yml'].includes(ext)) return ['CODE', 'fc-code'];
+  if(['zip','rar','7z','tar','gz','bz2'].includes(ext)) return ['ZIP', 'fc-zip'];
+  if(['mp4','mkv','mov','avi','webm','mp3','wav','m4a','flac'].includes(ext)) return ['MED', 'fc-media'];
+  if(['apk','exe','msi'].includes(ext)) return [ext === 'apk' ? 'APK' : 'APP', 'fc-app'];
+  if(['py','js','ts','java','json','html','css','sql','sh','ps1','yaml','yml','c','cpp','h','go','rs','m'].includes(ext)) return ['CODE', 'fc-code'];
   return ['FILE', 'fc-file'];
 }
 
@@ -2953,7 +3809,15 @@ function openSheet(title, actions){
 window.closeSheet = function(){ $('sheet-mask').classList.remove('show'); };
 
 /* ========== Interactive Question & Tool Approval Modal (Mobile <-> Desktop Sync) ========== */
+// Late HTTP snapshots and SSE replay can arrive after the response was accepted.
+const ixResolved = new Set(), ixShown = new Set();
+function rememberIx(ids, id){
+  ids.add(id);
+  if(ids.size > 512) ids.delete(ids.values().next().value);
+}
 function clearAllInteractionUi(){
+  ixResolved.clear();
+  ixShown.clear();
   state.pendingInteractions = [];
   ixActiveId = '';
   ixSubmitting = false;
@@ -2997,7 +3861,7 @@ function isIxQuestionAnswered(q, st){
 function findNextPreferredInteraction(excludeCollapsed){
   const list = state.pendingInteractions || [];
   if(!list.length) return null;
-  const activeMatches = list.filter(ix => ix.conversation_id === state.activeConvId && (!excludeCollapsed || !ixCollapsedIds.has(ix.id)));
+  const activeMatches = list.filter(ix => ix.conversation_id === state.activeConvId && (!excludeCollapsed || (!ixCollapsedIds.has(ix.id) && !ixShown.has(ix.id))));
   if(activeMatches.length) return activeMatches[0];
   if(excludeCollapsed) return null;
   return list[0];
@@ -3059,7 +3923,11 @@ function syncInteractionUi(opts){
 }
 
 function reconcilePendingInteractions(serverList, opts){
-  const incoming = Array.isArray(serverList) ? serverList.filter(x => x && x.id) : [];
+  const unique = new Map();
+  for(const item of Array.isArray(serverList) ? serverList : []){
+    if(item && item.id && !ixResolved.has(item.id)) unique.set(item.id, item);
+  }
+  const incoming = Array.from(unique.values());
   const fetchedAt = (opts && typeof opts.fetchedAt === 'number') ? opts.fetchedAt : 0;
   const now = Date.now();
   const prevMap = new Map((state.pendingInteractions || []).map(x => [x.id, x]));
@@ -3094,7 +3962,7 @@ function reconcilePendingInteractions(serverList, opts){
 }
 
 function onInteractionRequestEvent(ix){
-  if(!ix || !ix.id) return;
+  if(!ix || !ix.id || ixResolved.has(ix.id)) return;
   const now = Date.now();
   const idx = state.pendingInteractions.findIndex(x => x.id === ix.id);
   if(idx >= 0){
@@ -3115,6 +3983,7 @@ function onInteractionRequestEvent(ix){
 function onInteractionResolvedEvent(data){
   const iid = String((data && (data.interaction_id || data.id)) || '');
   if(!iid) return;
+  rememberIx(ixResolved, iid);
   const wasActive = (ixActiveId === iid);
   state.pendingInteractions = state.pendingInteractions.filter(x => x.id !== iid);
   ixDrafts.delete(iid);
@@ -3348,6 +4217,7 @@ window.onIxStepDelta = function(delta){
 function openInteractionModal(iid){
   const ix = state.pendingInteractions.find(x => x.id === iid);
   if(!ix) return;
+  rememberIx(ixShown, ix.id);
   ixActiveId = ix.id;
   ixSubmitting = false;
   ixCollapsedIds.delete(ix.id);
@@ -3519,36 +4389,21 @@ async function sendIxResponse(ix, payload, activeBtn, okToast){
   setIxFootBusy(true, activeBtn, '提交中…');
   try{
     const res = await callApi('POST', 'api/interactions/' + encodeURIComponent(ix.id) + '/respond', payload);
-    state.pendingInteractions = state.pendingInteractions.filter(x => x.id !== ix.id);
-    ixDrafts.delete(ix.id);
-    ixCollapsedIds.delete(ix.id);
-    if(ixActiveId === ix.id){
-      ixActiveId = '';
-      $('ix-mask').classList.remove('show');
-    }
-    ixSubmitting = false;
+    if(ixResolved.has(ix.id)) return;
+    onInteractionResolvedEvent({id: ix.id});
     if(res && res.already_resolved && res.resolved_by === 'desktop'){
       B.showToast('该询问已在电脑端处理');
     } else if(okToast){
       B.showToast(okToast);
     }
-    syncInteractionUi({autoOpen: true});
-    if(state.activeConvId){
-      setTimeout(() => refreshActiveConversationSilent(), 250);
-    }
+    if(state.activeConvId) setTimeout(() => refreshActiveConversationSilent(), 250);
   }catch(e){
-    setIxFootBusy(false, activeBtn);
+    if(ixResolved.has(ix.id)) return;
     if(e && (e.status === 404 || e.code === 'NOT_FOUND')){
-      state.pendingInteractions = state.pendingInteractions.filter(x => x.id !== ix.id);
-      ixDrafts.delete(ix.id);
-      ixCollapsedIds.delete(ix.id);
-      if(ixActiveId === ix.id){
-        ixActiveId = '';
-        $('ix-mask').classList.remove('show');
-      }
+      onInteractionResolvedEvent({id: ix.id});
       B.showToast('该确认弹窗已结束');
-      syncInteractionUi({autoOpen: true});
-    } else {
+    } else if(ixActiveId === ix.id){
+      setIxFootBusy(false, activeBtn);
       B.showToast('提交失败，请重试: ' + (e ? e.message : '网络异常'));
     }
   }
@@ -3646,9 +4501,9 @@ function applyLoadedImageToDom(path, url){
   });
 }
 
-function reloadImageFresh(path){
+function reloadImageFresh(path, convIdOpt){
   if(!path) return;
-  const cid = state.activeConvId || '';
+  const cid = convIdOpt || activeLbConvId() || state.activeConvId || '';
   imgCache.delete(cid + '|' + path);
   imgFullCache.delete(cid + '|' + path);
   B.showToast('正在从电脑重新获取原图…');
@@ -3659,6 +4514,7 @@ function reloadImageFresh(path){
       const lbImg = $('lightbox-img');
       delete lbImg.dataset.fbDone;
       lbImg.dataset.path = path;
+      lbImg.dataset.convid = cid;
       lbImg.src = res.url;
     }
     B.showToast('已更新原图');
@@ -3671,7 +4527,9 @@ window.retrySlotImage = function(slotId, encP){
   if(!sl || sl.classList.contains('loaded')) return;
   const sp = sl.querySelector('.img-loading');
   if(sp){ sp.className = 'img-loading'; sp.textContent = '重试加载中…'; }
-  fetchAuthImg(path, state.activeConvId, {full: false, force: false}).then(res => {
+  const cid = state.activeConvId;
+  fetchAuthImg(path, cid, {full: false, force: false}).then(res => {
+    if(cid !== state.activeConvId || !sl.isConnected) return;
     if(res && res.url){
       applyLoadedImageToDom(path, res.url);
     } else if(sl && !sl.classList.contains('loaded')){
@@ -3689,18 +4547,19 @@ window.retrySlotImage = function(slotId, encP){
   });
 };
 
-function openImageActionSheet(path){
+function openImageActionSheet(path, convIdOpt){
   if(!path) return;
   const fname = baseName(path) || '图片';
   const inLightbox = $('lightbox').classList.contains('show');
+  const cid = convIdOpt || (inLightbox ? activeLbConvId() : state.activeConvId) || '';
   haptic();
   const items = [];
   if(!inLightbox){
-    items.push({label: '查看大图', onClick: () => openLightboxByPath(path)});
+    items.push({label: '查看大图', onClick: () => openLightboxByPath(path, cid === '__host__' ? {convId: '__host__'} : null)});
   }
-  items.push({label: '保存图片到相册', primary: true, onClick: () => B.handleFileAction(path, state.activeConvId, 'save_image')});
-  items.push({label: '分享图片', onClick: () => B.handleFileAction(path, state.activeConvId, 'share_image')});
-  items.push({label: '重新加载原图', onClick: () => reloadImageFresh(path)});
+  items.push({label: '保存图片到相册', primary: true, onClick: () => B.handleFileAction(path, cid, 'save_image')});
+  items.push({label: '分享图片', onClick: () => B.handleFileAction(path, cid, 'share_image')});
+  items.push({label: '重新加载原图', onClick: () => reloadImageFresh(path, cid)});
   openSheet(fname, items);
 }
 
@@ -3730,6 +4589,8 @@ window.onRetryMsg = function(mid){
 
 /* ========== WeChat / QQ-Grade Full-Screen Pinch/Swipe Image Gallery ========== */
 const lb = {
+  convId: '',
+  images: [],
   idx: 0,
   scale: 1,
   tx: 0,
@@ -3791,24 +4652,29 @@ function resetLbTransform(animate){
   applyLbTransform(animate);
 }
 
+function activeLbConvId(){
+  return lb.convId || state.activeConvId || '';
+}
+
 function currentLbPath(){
-  return convImages[lb.idx] || '';
+  return (lb.images && lb.images[lb.idx]) || '';
 }
 
 function showLightboxAt(index){
-  if(!convImages.length) return;
-  lb.idx = Math.max(0, Math.min(convImages.length - 1, index));
-  const path = convImages[lb.idx];
+  if(!lb.images || !lb.images.length) return;
+  lb.idx = Math.max(0, Math.min(lb.images.length - 1, index));
+  const path = lb.images[lb.idx];
+  const cid = activeLbConvId();
   const tok = ++lb.loadToken;
   resetLbTransform(false);
 
-  $('lb-counter').textContent = `${lb.idx + 1} / ${convImages.length}`;
+  $('lb-counter').textContent = `${lb.idx + 1} / ${lb.images.length}`;
   $('lb-fname').textContent = baseName(path);
-  $('lb-prev').style.display = convImages.length > 1 ? 'inline-flex' : 'none';
-  $('lb-next').style.display = convImages.length > 1 ? 'inline-flex' : 'none';
+  $('lb-prev').style.display = lb.images.length > 1 ? 'inline-flex' : 'none';
+  $('lb-next').style.display = lb.images.length > 1 ? 'inline-flex' : 'none';
   $('lb-prev').style.opacity = lb.idx > 0 ? '1' : '.38';
-  $('lb-next').style.opacity = lb.idx < convImages.length - 1 ? '1' : '.38';
-  $('lb-nav-hint').textContent = convImages.length > 1
+  $('lb-next').style.opacity = lb.idx < lb.images.length - 1 ? '1' : '.38';
+  $('lb-nav-hint').textContent = lb.images.length > 1
     ? '双指缩放 · 左右滑切图 · 长按保存或分享'
     : '双指缩放 · 双击放大 · 长按保存或分享';
 
@@ -3816,9 +4682,17 @@ function showLightboxAt(index){
   const sp = $('lb-spinner');
   delete imgEl.dataset.fbDone;
   imgEl.dataset.path = path;
+  imgEl.dataset.convid = cid;
   imgEl.onerror = () => onCachedImgError(imgEl);
-  const fullCached = getCachedFullImgSrc(path, state.activeConvId);
-  const thumbCached = getCachedImgSrc(path, state.activeConvId);
+  const fullCached = getCachedFullImgSrc(path, cid);
+  const thumbCached = getCachedImgSrc(path, cid);
+  const onLbProgress = (done, total, bps, isP2p) => {
+    if(tok !== lb.loadToken) return;
+    const prefix = isP2p ? 'P2P 加载原图' : '加载原图';
+    const pct = total > 0 ? Math.min(99, Math.round((done * 100) / total)) : 0;
+    const spd = bps > 0 ? (' · ' + fmtBytes(bps) + '/s') : '';
+    sp.textContent = total > 0 ? `${prefix} ${pct}%${spd}` : `${prefix}…`;
+  };
   if(fullCached){
     sp.classList.add('hidden');
     sp.classList.remove('subtle');
@@ -3829,7 +4703,7 @@ function showLightboxAt(index){
     sp.textContent = '正在加载高清原图…';
     sp.classList.remove('hidden');
     sp.classList.add('subtle');
-    fetchAuthImg(path, state.activeConvId, {full: true}).then(res => {
+    fetchAuthImg(path, cid, {full: true, onProgress: onLbProgress}).then(res => {
       if(tok !== lb.loadToken) return;
       sp.classList.add('hidden');
       sp.classList.remove('subtle');
@@ -3843,7 +4717,7 @@ function showLightboxAt(index){
     imgEl.removeAttribute('src');
     sp.textContent = '加载原图中…';
     sp.classList.remove('hidden', 'subtle');
-    fetchAuthImg(path, state.activeConvId, {full: true}).then(res => {
+    fetchAuthImg(path, cid, {full: true, onProgress: onLbProgress}).then(res => {
       if(tok !== lb.loadToken) return;
       sp.classList.add('hidden');
       if(res && res.url){
@@ -3857,18 +4731,25 @@ function showLightboxAt(index){
   }
   // Preload lightweight thumbnails for adjacent images (fast swiping without saturating 4G!)
   for(const adj of [lb.idx - 1, lb.idx + 1]){
-    if(adj >= 0 && adj < convImages.length){
-      fetchAuthImg(convImages[adj], state.activeConvId, {full: false});
+    if(adj >= 0 && adj < lb.images.length){
+      fetchAuthImg(lb.images[adj], cid, {full: false});
     }
   }
 }
 
-window.openLightboxByPath = function(path){
+window.openLightboxByPath = function(path, opts){
   if(!path) return;
-  let idx = convImages.indexOf(path);
+  if(opts && opts.convId){
+    lb.convId = opts.convId;
+    lb.images = Array.isArray(opts.images) && opts.images.length ? opts.images.slice() : [path];
+  } else {
+    lb.convId = state.activeConvId || '';
+    lb.images = convImages.slice();
+  }
+  let idx = lb.images.indexOf(path);
   if(idx < 0){
-    convImages.push(path);
-    idx = convImages.length - 1;
+    lb.images.push(path);
+    idx = lb.images.length - 1;
   }
   $('lightbox').classList.remove('hud-hide');
   $('lightbox').classList.add('show');
@@ -3918,7 +4799,7 @@ window.closeLightbox = function(){
         lb.lpTimer = null;
         if(!lb.moved && !lb.pinching){
           lb.lpTriggered = true;
-          openImageActionSheet(currentLbPath());
+          openImageActionSheet(currentLbPath(), activeLbConvId());
         }
       }, 420);
     }
@@ -3956,7 +4837,7 @@ window.closeLightbox = function(){
         }
         if(lb.axis === 'x'){
           e.preventDefault();
-          const atEdge = (dx > 0 && lb.idx === 0) || (dx < 0 && lb.idx === convImages.length - 1);
+          const atEdge = (dx > 0 && lb.idx === 0) || (dx < 0 && lb.idx === lb.images.length - 1);
           lb.swipeDx = atEdge ? dx * 0.28 : dx;
           lb.pullDy = 0;
           applyLbTransform(false);
@@ -3991,7 +4872,7 @@ window.closeLightbox = function(){
       return;
     }
     if(lb.axis === 'x' && Math.abs(lb.swipeDx) > 54){
-      if(lb.swipeDx < 0 && lb.idx < convImages.length - 1){
+      if(lb.swipeDx < 0 && lb.idx < lb.images.length - 1){
         showLightboxAt(lb.idx + 1);
         return;
       }
@@ -4036,7 +4917,7 @@ window.closeLightbox = function(){
   }, {passive: true});
 
   stage.addEventListener('touchcancel', () => { clearLp(); lb.pinching = false; lb.swipeDx = 0; lb.pullDy = 0; applyLbTransform(true); }, {passive: true});
-  stage.addEventListener('contextmenu', e => { e.preventDefault(); openImageActionSheet(currentLbPath()); });
+  stage.addEventListener('contextmenu', e => { e.preventDefault(); openImageActionSheet(currentLbPath(), activeLbConvId()); });
 })();
 
 /* ========== Message Feed Rendering ========== */
@@ -4178,6 +5059,7 @@ function renderMessages(scrollBottom){
 
   convImages = allConvImgs;
   box.innerHTML = htmlParts.join('');
+  observeReadPreviews();
 
   for(const item of pendingImgs){
     const targetCid = state.activeConvId;
@@ -4248,7 +5130,478 @@ async function loadExternalList(forceRefresh){
   }finally{
     state.extLoading = false;
     renderDrawer();
+    renderHomeView();
   }
+}
+
+/* ========== Remote Host Files Browser ========== */
+let fsReqToken = 0;
+let fsSearchTimer = null;
+
+function fsQuickIconSvg(kind){
+  if(kind === 'desktop'){
+    return '<svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>';
+  }
+  if(kind === 'downloads'){
+    return '<svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+  }
+  if(kind === 'documents'){
+    return '<svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>';
+  }
+  if(kind === 'home'){
+    return '<svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1V9.5z"/></svg>';
+  }
+  return '<svg class="ico" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+}
+
+function updateFsSearchPlaceholder(){
+  const inp = $('home-search');
+  if(!inp) return;
+  if(state.homeTab === 'files'){
+    inp.placeholder = state.fs.path ? '搜索当前目录文件…' : '筛选常用位置或磁盘…';
+  } else {
+    inp.placeholder = '搜索对话、项目或消息内容…';
+  }
+}
+
+async function loadHostDir(dirPath, opts){
+  const target = String(dirPath || '');
+  const o = opts || {};
+  const tok = ++fsReqToken;
+  const switchingDir = target !== state.fs.path;
+  if(switchingDir && !o.keepSearch && $('home-search')){
+    $('home-search').value = '';
+    state.fs.query = '';
+  }
+  const sort = o.sort || state.fs.sort || 'name';
+  const q = typeof o.query === 'string' ? o.query : (state.fs.query || '');
+  state.fs.sort = sort;
+  state.fs.query = q;
+  state.fs.loading = true;
+  state.fs.error = '';
+  if(switchingDir){
+    state.fs.path = target;
+    state.fs.items = [];
+  }
+  updateFsSearchPlaceholder();
+  renderHomeView();
+
+  const qs = [`sort=${encodeURIComponent(sort)}`];
+  if(target) qs.push(`path=${encodeURIComponent(target)}`);
+  if(target && q) qs.push(`q=${encodeURIComponent(q)}`);
+  try{
+    const res = await callApi('GET', 'api/fs/list?' + qs.join('&'));
+    if(tok !== fsReqToken) return;
+    if(!res || !res.ok){
+      state.fs.error = (res && res.error) || '读取主机目录失败';
+      state.fs.loading = false;
+      renderHomeView();
+      return;
+    }
+    state.fs.loading = false;
+    state.fs.error = '';
+    state.fs.path = res.path || '';
+    state.fs.parent = res.parent || '';
+    state.fs.breadcrumbs = Array.isArray(res.breadcrumbs) && res.breadcrumbs.length
+      ? res.breadcrumbs
+      : [{label: '主机', path: ''}];
+    if(res.pc_name) state.fs.pcName = res.pc_name;
+    if(res.is_root){
+      state.fs.loadedRoot = true;
+      state.fs.quick = Array.isArray(res.quick) ? res.quick : [];
+      state.fs.drives = Array.isArray(res.drives) ? res.drives : [];
+      state.fs.items = [];
+      state.fs.totalCount = 0;
+      state.fs.truncated = false;
+    } else {
+      state.fs.items = Array.isArray(res.items) ? res.items : [];
+      state.fs.totalCount = Number(res.total_count || state.fs.items.length);
+      state.fs.truncated = !!res.truncated;
+    }
+    updateFsSearchPlaceholder();
+    renderHomeView();
+    const body = $('home-body');
+    if(body && switchingDir) body.scrollTop = 0;
+  }catch(e){
+    if(tok !== fsReqToken) return;
+    state.fs.loading = false;
+    if(e.message !== 'UNAUTHORIZED'){
+      state.fs.error = e.message || '无法连接电脑读取文件';
+    }
+    renderHomeView();
+  }
+}
+
+window.onHostCrumbTap = function(encPath){
+  haptic();
+  loadHostDir(decodeURIComponent(encPath || ''));
+};
+
+window.onHostDirTap = function(encPath){
+  haptic();
+  loadHostDir(decodeURIComponent(encPath || ''));
+};
+
+window.goHostParent = function(){
+  haptic();
+  loadHostDir(state.fs.parent || '');
+};
+
+window.refreshHostDir = function(){
+  haptic();
+  loadHostDir(state.fs.path || '', {keepSearch: true});
+};
+
+window.setHostSort = function(sortMode){
+  if(!sortMode || sortMode === state.fs.sort) return;
+  haptic();
+  loadHostDir(state.fs.path || '', {sort: sortMode, keepSearch: true});
+};
+
+window.openHostImageInLightbox = function(encPath){
+  const path = decodeURIComponent(encPath || '');
+  if(!path) return;
+  const siblings = (state.fs.items || []).filter(x => x && !x.is_dir && x.is_image).map(x => x.path);
+  openLightboxByPath(path, {convId: '__host__', images: siblings.length ? siblings : [path]});
+};
+
+window.openHostFileSheet = function(encPath, encName){
+  const path = decodeURIComponent(encPath || '');
+  const fname = decodeURIComponent(encName || '') || baseName(path) || '文件';
+  if(!path) return;
+  haptic();
+  openSheet(fname, [
+    {label: '下载保存到手机', primary: true, onClick: () => B.handleFileAction(path, '__host__', 'save')},
+    {label: '下载并用其他应用打开', onClick: () => B.handleFileAction(path, '__host__', 'open')},
+    {label: '下载并分享', onClick: () => B.handleFileAction(path, '__host__', 'share')},
+    {label: '复制电脑路径', onClick: () => B.copyToClipboard(path)},
+  ]);
+};
+
+window.onHostDownloadTap = function(ev, encPath, isImg){
+  if(ev && ev.stopPropagation) ev.stopPropagation();
+  const path = decodeURIComponent(encPath || '');
+  if(!path) return;
+  haptic();
+  B.handleFileAction(path, '__host__', isImg ? 'save_image' : 'save');
+};
+
+function onHostSearchInput(){
+  const q = ($('home-search') ? $('home-search').value : '').trim();
+  if($('home-search-clear')) $('home-search-clear').classList.toggle('hidden', !q);
+  state.fs.query = q;
+  if(!state.fs.path){
+    renderHomeView();
+    return;
+  }
+  if(!state.fs.truncated && !fsSearchTimer){
+    renderHomeView();
+    return;
+  }
+  if(fsSearchTimer) clearTimeout(fsSearchTimer);
+  fsSearchTimer = setTimeout(() => {
+    fsSearchTimer = null;
+    if(state.homeTab === 'files' && state.fs.path){
+      loadHostDir(state.fs.path, {query: q, keepSearch: true});
+    }
+  }, 260);
+}
+
+function renderHostFsBar(){
+  const bar = $('home-fs-bar');
+  if(!bar) return;
+  if(state.homeTab !== 'files'){
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const fs = state.fs;
+  const crumbs = Array.isArray(fs.breadcrumbs) && fs.breadcrumbs.length
+    ? fs.breadcrumbs
+    : [{label: '主机', path: ''}];
+  const upHtml = fs.path
+    ? `<button class="fs-up-btn" type="button" onclick="goHostParent()"><svg class="ico" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>上级</button>`
+    : '';
+  const crumbHtml = crumbs.map((c, idx) => {
+    const isLast = idx === crumbs.length - 1;
+    const enc = encodeURIComponent(c.path || '');
+    const sep = idx > 0 ? '<span class="fs-crumb-sep">›</span>' : '';
+    return `${sep}<button class="fs-crumb ${isLast ? 'cur' : ''}" type="button" onclick="onHostCrumbTap('${enc}')">${escHtml(c.label || '主机')}</button>`;
+  }).join('');
+  const refreshSvg = '<svg class="ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>';
+
+  let sortRowHtml = '';
+  if(fs.path){
+    const countTxt = fs.loading
+      ? '读取中…'
+      : (fs.truncated ? `前 ${fs.items.length} / ${fs.totalCount} 项` : `共 ${fs.items.length} 项`);
+    sortRowHtml = `<div class="fs-sort-row">
+      <button class="fs-sort-chip ${fs.sort === 'name' ? 'on' : ''}" type="button" onclick="setHostSort('name')">名称</button>
+      <button class="fs-sort-chip ${fs.sort === 'mtime' ? 'on' : ''}" type="button" onclick="setHostSort('mtime')">最新</button>
+      <button class="fs-sort-chip ${fs.sort === 'size' ? 'on' : ''}" type="button" onclick="setHostSort('size')">大小</button>
+      <span class="fs-count">${escHtml(countTxt)}</span>
+    </div>`;
+  }
+
+  bar.innerHTML = `<div class="fs-crumb-row">
+    ${upHtml}
+    <div class="fs-crumbs" id="fs-crumbs-scroll">${crumbHtml}</div>
+    <button class="fs-refresh-btn" type="button" title="刷新当前目录" aria-label="刷新" onclick="refreshHostDir()">${refreshSvg}</button>
+  </div>${sortRowHtml}`;
+
+  const sc = $('fs-crumbs-scroll');
+  if(sc) sc.scrollLeft = sc.scrollWidth;
+}
+
+function buildHostFilesHtml(q){
+  const fs = state.fs;
+  if(fs.error){
+    return `<div class="fs-list"><div class="fs-err-box">
+      <div class="fs-err-msg">${escHtml(fs.error)}</div>
+      <div style="display:flex;gap:8px">
+        <button class="btn primary sm" type="button" onclick="refreshHostDir()">重试</button>
+        ${fs.path ? '<button class="btn ghost sm" type="button" onclick="onHostCrumbTap(\'\')">返回主机根目录</button>' : ''}
+      </div>
+    </div></div>`;
+  }
+  if(fs.loading && !fs.items.length && (!fs.loadedRoot || fs.path)){
+    return '<div class="fs-list"><div class="fs-empty">正在读取电脑文件…</div></div>';
+  }
+
+  // Root overview: Quick Access + Logical Drives
+  if(!fs.path){
+    const quick = (fs.quick || []).filter(it => {
+      if(!q) return true;
+      return (it.label || '').toLowerCase().includes(q) || (it.path || '').toLowerCase().includes(q);
+    });
+    const drives = (fs.drives || []).filter(d => {
+      if(!q) return true;
+      return (d.name || '').toLowerCase().includes(q) || (d.path || '').toLowerCase().includes(q);
+    });
+    const quickHtml = quick.length
+      ? `<div class="fs-sec-hd"><span>常用位置</span><span>${escHtml(fs.pcName || hostInfo.pc_name || '')}</span></div>
+        <div class="fs-quick-grid">${quick.map(it => {
+          const enc = encodeURIComponent(it.path || '');
+          const kind = it.kind || 'project';
+          return `<div class="fs-quick-card" onclick="onHostDirTap('${enc}')">
+            <div class="fs-q-ico ${escHtml(kind)}">${fsQuickIconSvg(kind)}</div>
+            <div class="fs-q-meta">
+              <div class="fs-q-name">${escHtml(it.label || baseName(it.path))}</div>
+              <div class="fs-q-path">${escHtml(it.path || '')}</div>
+            </div>
+          </div>`;
+        }).join('')}</div>`
+      : '';
+    const drivesHtml = drives.length
+      ? `<div class="fs-sec-hd"><span>本机磁盘</span><span>${drives.length} 个卷</span></div>
+        <div class="fs-drive-list">${drives.map(d => {
+          const enc = encodeURIComponent(d.path || '');
+          const pct = Math.max(0, Math.min(100, Number(d.used_pct || 0)));
+          const barCls = pct >= 92 ? 'hot' : (pct >= 80 ? 'warn' : '');
+          const freeStr = fmtBytes(d.free_bytes) || '0 B';
+          const totStr = fmtBytes(d.total_bytes) || '0 B';
+          return `<div class="fs-drive-row" onclick="onHostDirTap('${enc}')">
+            <div class="fs-drive-ico">${escHtml(d.letter || '/')}</div>
+            <div class="fs-drive-main">
+              <div class="fs-drive-top">
+                <span class="fs-drive-name">${escHtml(d.name || d.path)}</span>
+                <span class="fs-drive-cap">可用 ${escHtml(freeStr)} / ${escHtml(totStr)}</span>
+              </div>
+              <div class="fs-drive-bar"><div class="fs-drive-fill ${barCls}" style="width:${pct}%"></div></div>
+            </div>
+          </div>`;
+        }).join('')}</div>`
+      : '';
+    if(!quickHtml && !drivesHtml){
+      return `<div class="fs-root-wrap"><div class="fs-empty">${q ? '未找到匹配的常用位置或磁盘' : '正在连接电脑获取磁盘列表…'}</div></div>`;
+    }
+    return `<div class="fs-root-wrap">${quickHtml}${drivesHtml}</div>`;
+  }
+
+  // Directory entries list
+  const items = (fs.items || []).filter(it => {
+    if(!q || fs.truncated) return true;
+    return (it.name || '').toLowerCase().includes(q);
+  });
+  if(!items.length){
+    return `<div class="fs-list"><div class="fs-empty">${q ? '当前目录下未找到匹配的文件' : '此文件夹为空'}</div></div>`;
+  }
+
+  const folderSvg = '<svg class="ico" width="19" height="19" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg>';
+  const dlSvg = '<svg class="ico" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
+  const chevSvg = '<svg class="ico fs-row-chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
+
+  const rowsHtml = items.map(it => {
+    const encP = encodeURIComponent(it.path || '');
+    const encN = encodeURIComponent(it.name || '');
+    if(it.is_dir){
+      return `<div class="fs-row" onclick="onHostDirTap('${encP}')">
+        <div class="fs-row-ico dir">${folderSvg}</div>
+        <div class="fs-row-main">
+          <div class="fs-row-name">${escHtml(it.name || '')}</div>
+          <div class="fs-row-sub"><span>文件夹</span>${it.time_short ? `<span>${escHtml(it.time_short)}</span>` : ''}</div>
+        </div>
+        ${chevSvg}
+      </div>`;
+    }
+    const [bTxt, bCls] = fileBadgeMeta(it.name || '');
+    const szStr = it.size === 0 ? '0 B' : (fmtBytes(it.size) || '0 B');
+    const rowAction = it.is_image
+      ? `openHostImageInLightbox('${encP}')`
+      : `openHostFileSheet('${encP}','${encN}')`;
+    return `<div class="fs-row" onclick="${rowAction}">
+      <div class="fs-row-ico ${bCls}">${escHtml(bTxt)}</div>
+      <div class="fs-row-main">
+        <div class="fs-row-name">${escHtml(it.name || '')}</div>
+        <div class="fs-row-sub"><span>${escHtml(szStr)}</span>${it.time_short ? `<span>${escHtml(it.time_short)}</span>` : ''}</div>
+      </div>
+      <button class="fs-dl-btn" type="button" title="下载到手机" aria-label="下载到手机" onclick="onHostDownloadTap(event,'${encP}',${it.is_image ? 'true' : 'false'})">${dlSvg}</button>
+    </div>`;
+  }).join('');
+
+  return `<div class="fs-list">${rowsHtml}</div>`;
+}
+
+/* ========== WeChat-Style Home Renderer ========== */
+function switchHomeTab(tab){
+  state.homeTab = (tab === 'projects' || tab === 'files' || tab === 'external') ? tab : 'recent';
+  $('htab-recent').classList.toggle('on', state.homeTab === 'recent');
+  $('htab-projects').classList.toggle('on', state.homeTab === 'projects');
+  if($('htab-files')) $('htab-files').classList.toggle('on', state.homeTab === 'files');
+  $('htab-external').classList.toggle('on', state.homeTab === 'external');
+  $('home-ext-filters').classList.toggle('hidden', state.homeTab !== 'external');
+  if($('btn-home-new')) $('btn-home-new').classList.toggle('hidden', state.homeTab === 'files');
+  const titleMap = {recent: 'AI 员工群', projects: '项目', files: '主机文件', external: '本机 CLI'};
+  $('home-title').textContent = titleMap[state.homeTab] || 'AI 员工群';
+  updateFsSearchPlaceholder();
+  if(state.homeTab === 'files' && !state.fs.loadedRoot && !state.fs.loading){
+    loadHostDir(state.fs.path || '', {keepSearch: true});
+    return;
+  }
+  if(state.homeTab === 'external' && !state.extLoaded){
+    const cached = diskReadJson('external_list');
+    if(cached && Array.isArray(cached.projects)){
+      state.extProjects = cached.projects;
+    }
+    loadExternalList(false);
+  }
+  renderHomeView();
+}
+
+function buildConvAvatarHtml(c){
+  const empId = (c.running_employee_ids && c.running_employee_ids[0])
+    || c.last_employee_id || c.bound_employee_id || '';
+  const emp = empId ? state.employees.find(e => e.id === empId) : null;
+  if(emp && emp.avatar){
+    return `<div class="rc-av" style="background:#fff"><img src="${emp.avatar}" alt=""></div>`;
+  }
+  if(emp){
+    const col = emp.color || '#4F46E5';
+    const ini = emp.initials || (emp.name || 'AI').slice(0, 2).toUpperCase();
+    return `<div class="rc-av" style="background:${escHtml(col)}">${escHtml(ini)}</div>`;
+  }
+  if(c.last_employee_color || c.last_employee_initials){
+    return `<div class="rc-av" style="background:${escHtml(c.last_employee_color || '#07C160')}">${escHtml(c.last_employee_initials || 'AI')}</div>`;
+  }
+  const ch = String(c.project_name || c.title || '群').trim().slice(0, 1) || '群';
+  const palette = ['#07C160', '#2563EB', '#0F766E', '#7C3AED', '#D97706', '#0284C7'];
+  let h = 0;
+  for(const x of String(c.project_id || c.id || '')) h = (h * 31 + x.charCodeAt(0)) >>> 0;
+  return `<div class="rc-av" style="background:${palette[h % palette.length]}">${escHtml(ch)}</div>`;
+}
+
+function renderHomeView(){
+  const body = $('home-body');
+  if(!body) return;
+  const q = ($('home-search') ? $('home-search').value : '').trim().toLowerCase();
+  if($('home-search-clear')) $('home-search-clear').classList.toggle('hidden', !q);
+  renderHostFsBar();
+
+  if(state.homeTab === 'files'){
+    body.innerHTML = buildHostFilesHtml(q);
+    return;
+  }
+  if(state.homeTab === 'projects'){
+    body.innerHTML = `<div class="home-proj-body">${buildProjectTreeHtml(q)}</div>`;
+    return;
+  }
+  if(state.homeTab === 'external'){
+    body.innerHTML = `<div class="home-proj-body">${buildExternalListHtml(q)}</div>`;
+    return;
+  }
+
+  const flat = getAllFlatConversations().filter(c => {
+    if(!q) return true;
+    return (c.title || '').toLowerCase().includes(q)
+      || (c.project_name || '').toLowerCase().includes(q)
+      || (c.preview || '').toLowerCase().includes(q)
+      || (c.last_preview || '').toLowerCase().includes(q);
+  });
+
+  if(!flat.length){
+    body.innerHTML = `<div class="home-list-pad"><div style="padding:46px 24px;text-align:center;color:var(--muted);font-size:13.5px">${
+      q ? '未找到匹配的对话' : (state.projects.length ? '暂无对话，点击右上角「+」新建对话' : '正在同步电脑端对话…')
+    }</div></div>`;
+    return;
+  }
+
+  const rows = flat.map(c => {
+    const unread = getConvUnreadCount(c);
+    const isBusy = !!c.busy;
+    const badgeHtml = unread > 0
+      ? `<span class="rc-badge">${unread > 99 ? '99+' : unread}</span>`
+      : '';
+    const runDotHtml = isBusy ? '<span class="rc-run-dot"></span>' : '';
+    const pinHtml = c.pinned ? '<span class="rc-pin">置顶</span>' : '';
+    const projHtml = c.project_name ? `<span class="rc-proj">${escHtml(c.project_name)}</span>` : '';
+
+    let row2Html = '';
+    if(isBusy){
+      const runNames = Array.isArray(c.running_employee_names) && c.running_employee_names.length
+        ? c.running_employee_names.join('、')
+        : '';
+      const runTxt = c.status_text || (runNames ? `${runNames} 正在回复…` : 'AI 正在思考与回复…');
+      row2Html = `<span class="rc-state-run"><span class="pulse-dot"></span>运行中</span><span class="rc-prev running">${escHtml(runTxt)}</span>`;
+    } else {
+      const prevTxt = c.last_preview || c.preview || '点击开始对话';
+      row2Html = `<span class="rc-prev ${unread > 0 ? 'unread' : ''}">${escHtml(prevTxt)}</span>`;
+    }
+
+    return `<div class="rc-item ${c.pinned ? 'pinned' : ''}" onclick="openConversationFromHome('${escHtml(c.id)}')">
+      <div class="rc-av-wrap">
+        ${buildConvAvatarHtml(c)}
+        ${badgeHtml}
+        ${runDotHtml}
+      </div>
+      <div class="rc-main">
+        <div class="rc-row1">
+          ${pinHtml}
+          <span class="rc-title">${escHtml(c.title || '未命名对话')}</span>
+          ${projHtml}
+          <span class="rc-time">${escHtml(c.time_short || '')}</span>
+        </div>
+        <div class="rc-row2">${row2Html}</div>
+      </div>
+    </div>`;
+  }).join('');
+
+  body.innerHTML = `<div class="home-list-pad">${rows}</div>`;
+}
+
+function openQuickNewConvSheet(){
+  if(!state.projects.length){
+    B.showToast('正在连接电脑端，请稍后再试');
+    return;
+  }
+  if(state.projects.length === 1){
+    createNewConv(state.projects[0].id);
+    return;
+  }
+  haptic();
+  openSheet('选择要在哪个项目新建对话', state.projects.map(p => ({
+    label: p.name + (p.workdir ? (' · ' + baseName(p.workdir)) : ''),
+    onClick: () => createNewConv(p.id),
+  })));
 }
 
 window.openExternalConv = async function(encJson){
@@ -4274,13 +5627,9 @@ window.openExternalConv = async function(encJson){
   }
 };
 
-function renderExternalDrawer(){
-  const box = $('drawer-list');
-  const q = ($('drawer-search').value || '').trim().toLowerCase();
-  updateToggleAllProjectsBtn();
+function buildExternalListHtml(q){
   if(state.extLoading && !state.extProjects.length){
-    box.innerHTML = '<div style="padding:28px;color:var(--muted);text-align:center;font-size:13px">正在扫描电脑本机 Codex / Antigravity / Claude 对话…</div>';
-    return;
+    return '<div style="padding:28px;color:var(--muted);text-align:center;font-size:13px">正在扫描电脑本机 Codex / Antigravity / Claude 对话…</div>';
   }
   const chevSvg = '<svg class="proj-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
   const blocks = [];
@@ -4321,17 +5670,17 @@ function renderExternalDrawer(){
       <div class="proj-convs ${collapsed ? 'collapsed' : ''}">${convHtml}</div>
     </div>`);
   }
-  box.innerHTML = blocks.join('') || '<div style="padding:24px;color:var(--muted);text-align:center;font-size:13px">未找到匹配的本机 CLI/App 对话</div>';
+  return blocks.join('') || '<div style="padding:24px;color:var(--muted);text-align:center;font-size:13px">未找到匹配的本机 CLI/App 对话</div>';
 }
 
-function renderDrawer(){
-  if(state.drawerTab === 'external'){
-    renderExternalDrawer();
-    return;
-  }
+function renderExternalDrawer(){
   const box = $('drawer-list');
   const q = ($('drawer-search').value || '').trim().toLowerCase();
   updateToggleAllProjectsBtn();
+  box.innerHTML = buildExternalListHtml(q);
+}
+
+function buildProjectTreeHtml(q){
   const chevSvg = '<svg class="proj-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
   const blocks = [];
   for(const p of state.projects){
@@ -4344,20 +5693,27 @@ function renderDrawer(){
     });
     if(q && !convs.length && !(p.name || '').toLowerCase().includes(q)) continue;
     const collapsed = q ? false : isProjectCollapsed(p);
-    const hasActive = allConvs.some(c => c.id === state.activeConvId);
+    const hasActive = state.view === 'chat' && allConvs.some(c => c.id === state.activeConvId);
     const hasBusy = allConvs.some(c => c.busy);
+    const projUnread = allConvs.reduce((acc, c) => acc + getConvUnreadCount(c), 0);
     const convHtml = collapsed ? '' : (
       convs.length
-        ? convs.map(c => `
-          <div class="conv-item ${c.id === state.activeConvId ? 'active' : ''}" onclick="selectConversation('${escHtml(c.id)}')">
-            <div class="conv-t">${c.busy ? '<span class="pulse-dot"></span>' : ''}<span>${escHtml(c.title)}</span></div>
-            <div class="conv-p"><span class="cp-txt">${escHtml(c.preview || '点击查看对话')}</span><span class="cp-tm">${escHtml(c.time_short || '')}</span></div>
-          </div>`).join('')
+        ? convs.map(c => {
+          const u = getConvUnreadCount(c);
+          const uBadge = u > 0 ? `<span class="conv-badge-inline">${u > 99 ? '99+' : u}</span>` : '';
+          return `
+          <div class="conv-item ${state.view === 'chat' && c.id === state.activeConvId ? 'active' : ''}" onclick="selectConversation('${escHtml(c.id)}')">
+            <div class="conv-t">${c.busy ? '<span class="pulse-dot"></span>' : ''}<span style="flex:1;overflow:hidden;text-overflow:ellipsis">${escHtml(c.title)}</span>${uBadge}</div>
+            <div class="conv-p"><span class="cp-txt">${escHtml(c.busy ? (c.status_text || '运行中…') : (c.last_preview || c.preview || '点击查看对话'))}</span><span class="cp-tm">${escHtml(c.time_short || '')}</span></div>
+          </div>`;
+        }).join('')
         : '<div class="proj-empty">暂无对话 · 点击右侧「+ 新对话」开始</div>'
     );
-    const dotHtml = collapsed && hasBusy
-      ? '<span class="pulse-dot"></span>'
-      : (collapsed && hasActive ? '<span class="proj-dot"></span>' : '');
+    const dotHtml = collapsed && projUnread > 0
+      ? `<span class="conv-badge-inline">${projUnread > 99 ? '99+' : projUnread}</span>`
+      : (collapsed && hasBusy
+        ? '<span class="pulse-dot"></span>'
+        : (collapsed && hasActive ? '<span class="proj-dot"></span>' : ''));
     blocks.push(`<div>
       <div class="proj-hdr ${collapsed ? 'collapsed' : ''} ${hasActive ? 'has-active' : ''}" onclick="toggleProjectCollapse('${escHtml(p.id)}')">
         <span class="proj-title">
@@ -4372,7 +5728,18 @@ function renderDrawer(){
       <div class="proj-convs ${collapsed ? 'collapsed' : ''}">${convHtml}</div>
     </div>`);
   }
-  box.innerHTML = blocks.join('') || '<div style="padding:24px;color:var(--muted);text-align:center;font-size:13px">未找到匹配的对话</div>';
+  return blocks.join('') || '<div style="padding:24px;color:var(--muted);text-align:center;font-size:13px">未找到匹配的对话</div>';
+}
+
+function renderDrawer(){
+  if(state.drawerTab === 'external'){
+    renderExternalDrawer();
+    return;
+  }
+  const box = $('drawer-list');
+  const q = ($('drawer-search').value || '').trim().toLowerCase();
+  updateToggleAllProjectsBtn();
+  box.innerHTML = buildProjectTreeHtml(q);
 }
 
 window.createNewConv = async function(projId){
@@ -4729,16 +6096,25 @@ window.removeAtt = function(i){ state.pendingAtts.splice(i, 1); renderAttBar(); 
 
 function detectMentionedEmpIds(text){
   const t = String(text || '');
-  const low = t.toLowerCase();
   if(/@(?:全体成员|所有人|全员|all)(?![a-z0-9_])/i.test(t)){
     return state.employees.map(e => e.id);
   }
   const found = [];
+  const escRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const engineCounts = {};
   for(const e of state.employees){
-    const keys = [e.name, e.engine, e.short].filter(Boolean).map(x => String(x).toLowerCase());
-    if(keys.some(k => low.includes('@' + k))){
-      if(!found.includes(e.id)) found.push(e.id);
+    if(e && e.engine) engineCounts[e.engine] = (engineCounts[e.engine] || 0) + 1;
+  }
+  for(const e of state.employees){
+    if(!e || !e.id) continue;
+    const keys = [e.name];
+    if(e.engine && engineCounts[e.engine] === 1){
+      keys.push(e.engine);
+      if(e.short) keys.push(e.short);
+      if(e.engine === 'deepseek') keys.push('小助手');
     }
+    const matched = keys.filter(Boolean).some(k => new RegExp('@' + escRe(k) + '(?![A-Za-z0-9_])', 'i').test(t));
+    if(matched && !found.includes(e.id)) found.push(e.id);
   }
   return found;
 }
@@ -5044,9 +6420,15 @@ function openInfoModal(){
       cacheStr = `${sz}（${st.conv_count || 0} 个对话 · ${st.image_count || 0} 张图片）`;
     }
   }catch{}
+  const modeLabel = hostInfo.mode === 'lan'
+    ? '局域网直连'
+    : (hostInfo.mode === 'p2p'
+      ? ('外网 P2P 直连' + (hostInfo.p2p_rtt_ms ? `（${hostInfo.p2p_rtt_ms} ms）` : ''))
+      : (hostInfo.mode === 'wan' ? '外网 HTTPS 隧道' : '未连接'));
   renderKvList($('info-host-box'), [
     ['已连接电脑', hostInfo.pc_name || '-'],
-    ['当前通道', hostInfo.mode === 'lan' ? '局域网直连' : (hostInfo.mode === 'wan' ? '外网 HTTPS 隧道' : '未连接')],
+    ['当前通道', modeLabel],
+    ...(hostInfo.mode === 'wan' && hostInfo.p2p_status ? [['P2P 状态', hostInfo.p2p_status]] : []),
     ['局域网地址', hostInfo.lan || '-'],
     ['外网隧道', hostInfo.wan || '未开启'],
     ['本地离线缓存', cacheStr],
@@ -5058,6 +6440,12 @@ function openInfoModal(){
     ['Keystore 指纹', devInfo.key_fingerprint || ''],
   ]);
   syncVoiceUi();
+  try{
+    if(B && B.getNotifyConfig){
+      state.notify = Object.assign({}, state.notify, JSON.parse(B.getNotifyConfig() || '{}'));
+    }
+  }catch{}
+  syncNotifyUi();
   $('info-modal').classList.add('show');
 }
 
@@ -5073,9 +6461,42 @@ $('btn-manual-go').onclick = () => {
   setPairStatus('正在发起配对请求…', '');
   B.startPairing(v);
 };
-$('btn-drawer').onclick = () => toggleDrawer(true);
+$('btn-back-home').onclick = () => showHomeView();
+if($('btn-drawer')) $('btn-drawer').onclick = () => toggleDrawer(true);
 $('drawer-mask').onclick = () => toggleDrawer(false);
 $('drawer-search').addEventListener('input', renderDrawer);
+$('btn-home-new').onclick = openQuickNewConvSheet;
+$('btn-home-info').onclick = openInfoModal;
+$('home-search').addEventListener('input', () => {
+  if(state.homeTab === 'files') onHostSearchInput();
+  else renderHomeView();
+});
+$('home-search-clear').onclick = () => {
+  $('home-search').value = '';
+  if(state.homeTab === 'files'){
+    state.fs.query = '';
+    if(state.fs.path && state.fs.truncated) loadHostDir(state.fs.path, {query: '', keepSearch: true});
+    else renderHomeView();
+  } else {
+    renderHomeView();
+  }
+};
+$('htab-recent').onclick = () => switchHomeTab('recent');
+$('htab-projects').onclick = () => switchHomeTab('projects');
+$('htab-files').onclick = () => switchHomeTab('files');
+$('htab-external').onclick = () => switchHomeTab('external');
+$('home-ext-filters').querySelectorAll('.ext-chip[data-eng]').forEach(btn => {
+  btn.onclick = () => {
+    state.extEngine = btn.dataset.eng || 'all';
+    $('home-ext-filters').querySelectorAll('.ext-chip[data-eng]').forEach(x => x.classList.toggle('on', x === btn));
+    $('ext-filters').querySelectorAll('.ext-chip').forEach(x => x.classList.toggle('on', x.dataset.eng === state.extEngine));
+    renderHomeView();
+    renderDrawer();
+  };
+});
+$('btn-home-ext-refresh').onclick = () => loadExternalList(true);
+$('nt-toggle').onclick = () => { haptic(); pushNotifyConfig({enabled: !state.notify.enabled}); };
+$('btn-nt-perm').onclick = () => { haptic(); if(B && B.requestNotificationPermission) B.requestNotificationPermission(); };
 $('tab-local').onclick = () => switchDrawerTab('local');
 $('tab-external').onclick = () => switchDrawerTab('external');
 $('ext-filters').querySelectorAll('.ext-chip').forEach(btn => {
@@ -5178,7 +6599,7 @@ $('btn-ec-apply').onclick = applyEmpCfgSheet;
     }
   });
 })();
-$('btn-reconnect').onclick = () => { $('info-modal').classList.remove('show'); B.connectStream(); loadBootstrap(true); };
+$('btn-reconnect').onclick = () => { $('info-modal').classList.remove('show'); B.connectStream(); loadBootstrap(false); };
 $('btn-clear-cache').onclick = () => {
   convCache.clear();
   imgCache.clear();
@@ -5205,9 +6626,9 @@ $('btn-scroll-bottom').onclick = () => { const b = $('messages'); b.scrollTop = 
 $('messages').addEventListener('scroll', updateScrollBtn, {passive: true});
 $('lb-close').onclick = closeLightbox;
 $('lb-prev').onclick = () => { if(lb.idx > 0) showLightboxAt(lb.idx - 1); };
-$('lb-next').onclick = () => { if(lb.idx < convImages.length - 1) showLightboxAt(lb.idx + 1); };
-$('lb-save').onclick = () => { const p = currentLbPath(); if(p) B.handleFileAction(p, state.activeConvId, 'save_image'); };
-$('lb-share').onclick = () => { const p = currentLbPath(); if(p) B.handleFileAction(p, state.activeConvId, 'share_image'); };
+$('lb-next').onclick = () => { if(lb.idx < lb.images.length - 1) showLightboxAt(lb.idx + 1); };
+$('lb-save').onclick = () => { const p = currentLbPath(); if(p) B.handleFileAction(p, activeLbConvId(), 'save_image'); };
+$('lb-share').onclick = () => { const p = currentLbPath(); if(p) B.handleFileAction(p, activeLbConvId(), 'share_image'); };
 $('input').addEventListener('input', () => {
   const inp = $('input');
   inp.style.height = 'auto';
@@ -5264,6 +6685,13 @@ $('input').addEventListener('input', () => {
   state.collapsedProjects = (savedCol && typeof savedCol === 'object') ? savedCol : {};
   const savedExtCol = loadUiPrefJson('collapsed_ext_projects_v1', {});
   state.collapsedExtProjects = (savedExtCol && typeof savedExtCol === 'object') ? savedExtCol : {};
+  try {
+    if(B && B.getNotifyConfig){
+      const nc = JSON.parse(B.getNotifyConfig() || '{}');
+      state.notify = Object.assign({}, state.notify, nc);
+    }
+  }catch{}
+  syncNotifyUi();
   try {
     if(B && B.getVoiceConfig){
       const vc = JSON.parse(B.getVoiceConfig() || '{}');

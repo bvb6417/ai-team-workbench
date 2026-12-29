@@ -1,8 +1,10 @@
 """Main WeChat-style AI Team Workbench with Project -> Conversation tree, unified AI Team config, and Software Settings."""
 from __future__ import annotations
 
+import atexit
 from collections import OrderedDict
 from concurrent.futures import Future
+import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime
 import os
@@ -65,6 +67,7 @@ from .models import (
     new_id,
     now_iso,
     short_time,
+    read_image_path,
 )
 from .orchestrator import GroupOrchestrator, UIEvent
 from .quota import QuotaReport, QuotaWindow, query_quota
@@ -81,6 +84,13 @@ from .paths import (
 from .remote_server import MobileRemoteBridge, PendingPairRequest
 from .remote_tunnel import find_cloudflared, normalize_custom_remote_origin, parse_ssh_target
 from .storage import WorkspaceStore
+from .tray_icon import (
+    SingleInstanceGuard,
+    WindowsTrayIcon,
+    bring_window_to_front,
+    is_window_foreground,
+    is_window_maximized,
+)
 from .ui_chat_area import ChatMessageArea, lock_child_redraw, open_path_default
 from .ui_dialogs import (
     EmployeeEditorDialog,
@@ -134,8 +144,28 @@ CODEX_SPEEDS = {"": "跟随设置", "default": "标准", "fast": "加速 Fast"}
 class AITeamChatApp:
     """Three-column desktop workbench: Project->Conversation tree + WeChat chat canvas + Team drawer."""
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(
+        self,
+        root: tk.Tk,
+        *,
+        instance_guard: SingleInstanceGuard | None = None,
+    ) -> None:
+        self._instance_guard = instance_guard
+        if self._instance_guard is None:
+            guard = SingleInstanceGuard()
+            if not guard.acquire():
+                try:
+                    root.destroy()
+                except tk.TclError:
+                    pass
+                sys.exit(0)
+            self._instance_guard = guard
+
         self.root = root
+        self._hidden_to_tray = False
+        self._tray_restore_zoomed = False
+        self._quitting = False
+        self.tray: WindowsTrayIcon | None = None
         self.root.title("AI 员工工作台 · Antigravity / Codex / Claude / DeepSeek")
         self._window_icon_photos: list[tk.PhotoImage] = []
         self._apply_window_icon()
@@ -189,6 +219,7 @@ class AITeamChatApp:
             on_retry_message=self._remote_retry_message,
             on_create_conversation=self._remote_create_conversation,
             get_allowed_dirs=self._remote_get_allowed_dirs,
+            on_mark_read=self._remote_mark_read,
             on_queue_action=self._remote_queue_action,
             get_external_list=self._remote_get_external_list,
             on_open_external=self._remote_open_external,
@@ -229,6 +260,7 @@ class AITeamChatApp:
         self._drawer_user_pref = True
         self._busy_send_mode = "steer"  # "steer" (立即插话) | "queue" (排队续接)
         self.pending_attachments: list[str] = []
+        self._draft_attachments: dict[str, list[str]] = {}
         self.mention_popup: MentionPopup | None = None
         self._emp_quick_popup: tk.Toplevel | None = None
         self._conv_status: dict[str, str] = {}
@@ -250,6 +282,7 @@ class AITeamChatApp:
         self._settings_sig: tuple | None = None
         self._page_dirty: dict[str, bool] = {"employees": True, "remote": True, "settings": True}
         self._resize_job: str | None = None
+        self._poll_job: str | None = None
         self._last_root_size: tuple[int, int] = (0, 0)
 
         self._build_shell()
@@ -260,6 +293,7 @@ class AITeamChatApp:
         self._switch_page("chats")
 
         self.root.bind("<Configure>", self._on_root_configure, add="+")
+        self.root.bind("<FocusIn>", self._on_root_focus_in, add="+")
         self.root.bind("<Control-n>", self._shortcut_new_conversation)
         self.root.bind("<Control-N>", self._shortcut_new_conversation)
         self.root.bind("<Control-f>", self._shortcut_focus_search)
@@ -268,11 +302,12 @@ class AITeamChatApp:
         threading.Thread(target=self._probe_engines_bg, daemon=True).start()
         threading.Thread(target=self._sync_project_bindings_bg, daemon=True).start()
         self.root.after(120, self._flush_initial_chrome_paint)
-        self.root.after(40, self._poll_events)
+        self._poll_job = self.root.after(40, self._poll_events)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._init_tray()
 
     def _apply_window_icon(self) -> None:
-        """Apply assets/app_icon.ico and app_icon.png to title bar, Alt-Tab, and Windows taskbar."""
+        """Apply the brand 03-呼唤气泡 icon to title bar, Alt-Tab, and Windows taskbar."""
         try:
             ico = get_app_icon_ico()
             if sys.platform == "win32" and ico.is_file():
@@ -329,7 +364,7 @@ class AITeamChatApp:
 
     def _on_root_resize_settled(self) -> None:
         self._resize_job = None
-        if not self.root.winfo_exists():
+        if self._hidden_to_tray or self._quitting or not self.root.winfo_exists():
             return
         win_w = self.root.winfo_width()
         if win_w < self.px(1020) and self.drawer_open:
@@ -585,16 +620,6 @@ class AITeamChatApp:
         )
         btn_dir.pack(side="left", padx=self.px(2))
         Tooltip(btn_dir, "打开当前项目文件夹")
-
-        btn_reset = ttk.Button(
-            self.hdr_actions,
-            image=vector_icon(self.root, "refresh", self.px(16), color=PALETTE["muted"]),
-            style="Quiet.TButton",
-            command=self._reset_current_sessions,
-            takefocus=False,
-        )
-        btn_reset.pack(side="left", padx=self.px(2))
-        Tooltip(btn_reset, "重置当前对话的 CLI 续聊会话")
 
         self.btn_drawer = ttk.Button(
             self.hdr_actions,
@@ -986,16 +1011,6 @@ class AITeamChatApp:
         )
         self.btn_relay.pack(side="left", padx=self.px(2))
         Tooltip(self.btn_relay, "开启/关闭员工互相 @ 自动接力")
-
-        btn_clear = ttk.Button(
-            tb,
-            image=vector_icon(self.root, "clear", self.px(16), color=PALETTE["muted"]),
-            style="Quiet.TButton",
-            command=self._clear_current_chat,
-            takefocus=False,
-        )
-        btn_clear.pack(side="left", padx=self.px(2))
-        Tooltip(btn_clear, "清空当前对话记录")
 
         tk.Frame(tb, bg=DIVIDER, width=1).pack(side="left", fill="y", padx=self.px(8), pady=self.px(7))
 
@@ -1440,7 +1455,6 @@ class AITeamChatApp:
             command=lambda: self._set_project_field("auto_relay", bool(r_var.get())),
         ).pack(side="right")
 
-        ttk.Button(pad, text="重置本对话 CLI 续聊会话", command=self._reset_current_sessions).pack(fill="x")
         self.drawer_scroll.schedule()
 
     # ------------------------------------------------------------------
@@ -1815,8 +1829,6 @@ class AITeamChatApp:
             st.default_workdir,
             st.use_session_resume,
             st.timeout_seconds,
-            st.context_messages,
-            st.context_max_chars,
             st.proxy_url,
             st.simulation_mode,
         )
@@ -1912,9 +1924,24 @@ class AITeamChatApp:
 
         ttk.Separator(sec_run).pack(fill="x", padx=px(14))
 
+        row_notify = SettingRow(
+            sec_run,
+            "回复完成时弹出 Windows 右下角提示",
+            "窗口隐藏在托盘、最小化、未聚焦或后台对话回复完成时，在系统右下角弹出原生通知（点击直达对话）",
+        )
+        row_notify.pack(fill="x")
+        notify_var = tk.BooleanVar(value=self.store.settings.desktop_notify)
+        SquareSwitch(
+            row_notify.action,
+            variable=notify_var,
+            command=lambda: self._update_global_setting("desktop_notify", bool(notify_var.get())),
+        ).pack()
+
+        ttk.Separator(sec_run).pack(fill="x", padx=px(14))
+
         row_limits = SettingRow(
             sec_run,
-            "无输出超时与上下文窗口",
+            "无输出超时",
             "超时默认 0，由 CLI 管理运行与重试。设为正数可启用工作台的无输出超时。",
         )
         row_limits.pack(fill="x")
@@ -1923,16 +1950,10 @@ class AITeamChatApp:
         ttk.Label(lim_box, text="超时(秒)").pack(side="left", padx=(0, px(4)))
         t_var = tk.StringVar(value=str(self.store.settings.timeout_seconds))
         ttk.Spinbox(lim_box, from_=0, to=1800, increment=30, textvariable=t_var, width=5).pack(side="left", padx=(0, px(10)))
-        ttk.Label(lim_box, text="条数").pack(side="left", padx=(0, px(4)))
-        c_var = tk.StringVar(value=str(self.store.settings.context_messages))
-        ttk.Spinbox(lim_box, from_=4, to=60, increment=2, textvariable=c_var, width=4).pack(side="left", padx=(0, px(10)))
-        ttk.Label(lim_box, text="字数上限").pack(side="left", padx=(0, px(4)))
-        ch_var = tk.StringVar(value=str(self.store.settings.context_max_chars))
-        ttk.Spinbox(lim_box, from_=2000, to=60000, increment=2000, textvariable=ch_var, width=6).pack(side="left", padx=(0, px(8)))
         ttk.Button(
             lim_box,
             text="应用",
-            command=lambda: self._apply_numeric_settings(t_var.get(), c_var.get(), ch_var.get()),
+            command=lambda: self._apply_timeout(t_var.get()),
             padding=(px(10), px(4)),
         ).pack(side="left")
 
@@ -2344,7 +2365,7 @@ class AITeamChatApp:
 
         status_row = ttk.Frame(right_col)
         status_row.pack(fill="x", pady=(0, px(8)))
-        if running and tunnel_on:
+        if running and (tunnel_on or (has_custom and not uses_custom_ssh)):
             Badge(status_row, text="局域网 + 外网就绪", kind="success").pack(side="left")
         elif running:
             Badge(status_row, text="局域网就绪", kind="success").pack(side="left")
@@ -2521,6 +2542,8 @@ class AITeamChatApp:
                 self._render_settings_page()
             else:
                 self._refresh_drawer()
+                if self.active_conv_id:
+                    self._mark_conversation_read(self.active_conv_id, broadcast=True)
         finally:
             if use_batch:
                 chrome.end_update()
@@ -2592,10 +2615,15 @@ class AITeamChatApp:
             return
 
         self._close_mention_popup()
+        prev_conv_id = self.active_conv_id
+        if prev_conv_id and prev_conv_id != conv_id:
+            if self.pending_attachments:
+                self._draft_attachments[prev_conv_id] = list(self.pending_attachments)
+            else:
+                self._draft_attachments.pop(prev_conv_id, None)
+            self.pending_attachments = list(self._draft_attachments.get(conv_id, []))
         self.active_conv_id = conv_id
-        if conv.unread:
-            conv.unread = 0
-            self.store.update_conversation(conv)
+        self._mark_conversation_read(conv.id, broadcast=True, refresh_tree=False)
 
         chrome = getattr(self, "chrome", None)
         use_batch = self._use_batch_redraw()
@@ -2757,7 +2785,7 @@ class AITeamChatApp:
         relay_txt = " · 自动互@" if proj.auto_relay else ""
         sim_txt = " · [模拟]" if self.store.settings.simulation_mode else ""
 
-        if busy and targets:
+        if busy and running_ids and targets:
             target_ids = {t.id for t in targets}
             overlap = target_ids & running_ids
             names = " / ".join(t.name for t in targets)
@@ -2773,7 +2801,7 @@ class AITeamChatApp:
                 elif can_live:
                     self.btn_busy_mode.configure(text="⚡ 实时插话")
                     self.btn_send.configure(text="⚡ 插话")
-                    self.target_hint_var.set(f"{running_names} 运行中 · 发送将实时插话调整方向（不中断会话）{sim_txt}")
+                    self.target_hint_var.set(f"{running_names} 运行中 · 发送将实时插话 {names}（@其他员工可并行）{sim_txt}")
                 else:
                     self.btn_busy_mode.configure(text="⚡ 打断重发")
                     self.btn_send.configure(text="⚡ 重发")
@@ -2788,6 +2816,9 @@ class AITeamChatApp:
                     self.btn_send.configure(text="🔀 并行")
                     self.target_hint_var.set(f"{running_names} 运行中 · 将并行发给 {names}（不打断当前）{sim_txt}")
             return
+
+        if not busy or not running_ids:
+            self.btn_send.configure(text="发送")
 
         if not targets:
             self.target_hint_var.set(f"首次未 @ 员工将仅记录消息，不触发回复 · 点击头像或键入 @ 可呼叫员工{sim_txt}")
@@ -3282,7 +3313,8 @@ class AITeamChatApp:
             proj.external_bindings = detect_project_bindings(resolved)
             self.store.update_project(proj, touch=True)
             for c in self.store.get_project_conversations(proj.id):
-                self.store.reset_conversation_sessions(c.id)
+                self.orchestrator.bump_session_epoch(c.id)
+                self.orchestrator.stop_conversation(c.id)
             self.chat_area._workdir = resolved
             self._update_header()
             self._refresh_drawer(force=True)
@@ -3551,6 +3583,11 @@ class AITeamChatApp:
             "interaction_request",
             {"conversation_id": entry.conv_id, "interaction": serialized},
         )
+        conv_ix = self.store.get_conversation(entry.conv_id)
+        if conv_ix is not None:
+            ix_title = f"{serialized.get('employee_name') or 'AI'} 等待你的确认"
+            ix_body = f"{conv_ix.title} · {serialized.get('title') or serialized.get('subtitle') or '点击查看详情'}"
+            self._maybe_show_desktop_notification(conv_ix, ix_title, ix_body)
         self._interaction_queue.append(entry)
         self._pump_interaction_queue()
 
@@ -3832,7 +3869,8 @@ class AITeamChatApp:
     # Orchestrator UI Event Loop
     # ------------------------------------------------------------------
     def _poll_events(self) -> None:
-        if not self.root.winfo_exists():
+        self._poll_job = None
+        if self._quitting or not self.root.winfo_exists():
             return
         try:
             for _ in range(40):
@@ -3843,16 +3881,20 @@ class AITeamChatApp:
                     pass
         except queue.Empty:
             pass
+        if self._quitting or not self.root.winfo_exists():
+            return
         try:
             for _ in range(60):
                 ev = self.events.get_nowait()
                 self._handle_ui_event(ev)
         except queue.Empty:
             pass
+        if self._quitting or not self.root.winfo_exists():
+            return
         if self._stream_dirty and self._stream_flush_job is None:
             self._stream_flush_job = self.root.after(75, self._flush_stream_updates)
         interval = 15 if self.remote_bridge.running else 35
-        self.root.after(interval, self._poll_events)
+        self._poll_job = self.root.after(interval, self._poll_events)
 
     def _handle_ui_event(self, ev: UIEvent) -> None:
         conv = self.store.get_conversation(ev.conversation_id)
@@ -3864,12 +3906,21 @@ class AITeamChatApp:
         if ev.kind == "message_start":
             msg: ChatMessage = ev.payload["message"]
             self.store.append_message(msg)
+            running_ids = self.orchestrator.get_running_employee_ids(conv.id)
+            running_names = [
+                e.name for eid in running_ids
+                if (e := self.store.get_employee(eid)) is not None
+            ]
             self.remote_bridge.broadcast_event(
                 "message_start",
                 {
                     "conversation_id": conv.id,
+                    "conv_title": conv.title,
+                    "project_name": proj.name if proj else "",
                     "message": self._serialize_message_for_mobile(msg, proj),
-                    "running_employee_ids": self.orchestrator.get_running_employee_ids(conv.id),
+                    "running_employee_ids": running_ids,
+                    "running_employee_names": running_names,
+                    "status_text": self._conv_status.get(conv.id, ""),
                 },
             )
             if conv.id == self.active_conv_id and self.active_page == "chats":
@@ -3881,9 +3932,6 @@ class AITeamChatApp:
                     extra_workdirs=proj.extra_workdirs if proj else [],
                     user_avatar_path=self.store.settings.user_avatar_path,
                 )
-            else:
-                conv.unread += 1
-                self.store.update_conversation(conv)
             self._refresh_project_tree()
             self._update_composer_controls()
 
@@ -3920,6 +3968,10 @@ class AITeamChatApp:
             msg = next((m for m in reversed(msgs) if m.id == mid), None)
             if msg is not None and isinstance(tl_ev, dict):
                 if apply_timeline_event(msg.timeline, tl_ev):
+                    if tl_ev.get("status") == "done":
+                        step = next((s for s in reversed(msg.timeline) if s.get("id") == tl_ev.get("id")), None)
+                        if step and read_image_path(step):
+                            self.remote_bridge.index_read_image(conv.id, step)
                     self.remote_bridge.broadcast_event(
                         "message_timeline",
                         {"conversation_id": conv.id, "message_id": mid, "event": dict(tl_ev)},
@@ -3928,50 +3980,108 @@ class AITeamChatApp:
                         self._stream_dirty.add(mid)
 
         elif ev.kind == "status":
-            self._conv_status[conv.id] = ev.payload.get("text", "")
+            status_txt = ev.payload.get("text", "")
+            self._conv_status[conv.id] = status_txt
+            self.remote_bridge.broadcast_event(
+                "conv_status",
+                {
+                    "conversation_id": conv.id,
+                    "status_text": status_txt,
+                    "busy": self.orchestrator.is_conversation_busy(conv.id),
+                },
+            )
             if conv.id == self.active_conv_id:
-                self.conv_status_var.set(self._conv_status[conv.id])
+                self.conv_status_var.set(status_txt)
             self._refresh_project_tree()
 
         elif ev.kind == "message_done":
             mid = ev.payload["message_id"]
             msg = next((m for m in reversed(msgs) if m.id == mid), None)
+            msg_seq = 0
+            msg_content = str(ev.payload.get("content") or "").strip()
+            msg_status = ev.payload.get("status")
+            is_real_agent_done = (
+                msg is not None
+                and msg.sender_type == "agent"
+                and msg_status in ("done", "error")
+                and msg_content not in ("", "（无回复内容）", "（已停止生成）", "（已在处理中途接收实时插话）", "No response requested.")
+            )
             if msg is not None:
                 msg.content = ev.payload["content"]
-                msg.status = ev.payload["status"]
+                msg.status = msg_status
                 msg.meta = ev.payload.get("meta", "")
                 msg.simulated = bool(ev.payload.get("simulated", False))
                 if isinstance(ev.payload.get("timeline"), list):
                     msg.timeline = [dict(x) for x in ev.payload["timeline"] if isinstance(x, dict)]
                 self.store.update_message_row(msg)
+                msg_seq = self.store.get_message_seq(msg.id)
+                if is_real_agent_done and not self._is_pc_viewing_conv(conv.id):
+                    conv.unread = int(conv.unread or 0) + 1
+                    self.store.update_conversation(conv)
+                running_ids = self.orchestrator.get_running_employee_ids(conv.id)
+                running_names = [
+                    e.name for eid in running_ids
+                    if (e := self.store.get_employee(eid)) is not None
+                ]
+                msg_ser = self._serialize_message_for_mobile(msg, proj)
+                if msg_seq > 0:
+                    msg_ser["seq"] = msg_seq
+                summary_txt = self._clean_notification_preview(msg.content)
                 self.remote_bridge.broadcast_event(
                     "message_done",
                     {
                         "conversation_id": conv.id,
-                        "message": self._serialize_message_for_mobile(msg, proj),
-                        "running_employee_ids": self.orchestrator.get_running_employee_ids(conv.id),
+                        "conv_title": conv.title,
+                        "project_name": proj.name if proj else "",
+                        "seq": msg_seq,
+                        "unread": int(conv.unread or 0),
+                        "summary": summary_txt,
+                        "message": msg_ser,
+                        "running_employee_ids": running_ids,
+                        "running_employee_names": running_names,
                     },
                 )
             sess_id = ev.payload.get("session_id")
+            ev_epoch = ev.payload.get("session_epoch")
             synced_msg_id = str(ev.payload.get("synced_msg_id") or "")
             emp_id = ev.payload.get("employee_id")
-            msg_status = ev.payload.get("status")
-            msg_content = str(ev.payload.get("content") or "").strip()
-            if sess_id and emp_id:
+            epoch_valid = ev_epoch is None or ev_epoch == self.orchestrator.get_session_epoch(conv.id)
+            if sess_id and emp_id and epoch_valid:
                 # Retain CLI session_id even on timeout/stop so next turn resumes seamlessly
                 cursor_to_save = (
                     synced_msg_id
-                    if (msg_status == "done" and msg_content and msg_content != "（无回复内容）")
+                    if (
+                        msg_status == "done"
+                        and synced_msg_id
+                        and msg_content
+                        and msg_content not in ("（无回复内容）", "（已在处理中途接收实时插话）", "No response requested.")
+                    )
                     else conv.session_cursors.get(emp_id, "")
                 )
                 self.store.set_session_id(conv.id, emp_id, sess_id, last_seen_msg_id=cursor_to_save)
             if emp_id:
                 conv.last_employee_id = emp_id
                 self.store.update_conversation(conv, touch=True)
+            running_ids = self.orchestrator.get_running_employee_ids(conv.id)
+            running_names = [
+                e.name for eid in running_ids
+                if (e := self.store.get_employee(eid)) is not None
+            ]
+            if running_names:
+                self._conv_status[conv.id] = f"{' / '.join(running_names)} 正在输入…"
+                if conv.id == self.active_conv_id:
+                    self.conv_status_var.set(self._conv_status[conv.id])
             if conv.id == self.active_conv_id and msg is not None:
                 self._stream_dirty.discard(mid)
                 self.chat_area.update_message(msg)
+            if is_real_agent_done and msg is not None:
+                emp_label = msg.sender_name or "AI 员工"
+                n_title = f"{emp_label} 回复出错 · {conv.title}" if msg.status == "error" else f"{emp_label} 回复完成 · {conv.title}"
+                n_body = self._clean_notification_preview(msg.content) or "点击查看最新回复"
+                self._maybe_show_desktop_notification(conv, n_title, n_body)
             self._refresh_project_tree()
+            if conv.id == self.active_conv_id:
+                self._update_composer_controls()
 
         elif ev.kind == "queue_updated":
             queued = ev.payload.get("queued") or []
@@ -4261,6 +4371,10 @@ class AITeamChatApp:
             )
         )
         self._select_conversation(conv.id, force=True)
+        self.remote_bridge.broadcast_event(
+            "conversation_created",
+            {"project_id": proj.id, "conversation_id": conv.id},
+        )
         notify(self.root, f"已创建项目「{proj.name}」。", kind="success")
 
     def _add_extra_folder_to_current_project(self) -> None:
@@ -4320,6 +4434,10 @@ class AITeamChatApp:
             )
         )
         self._select_conversation(conv.id, force=True)
+        self.remote_bridge.broadcast_event(
+            "conversation_created",
+            {"project_id": proj.id, "conversation_id": conv.id},
+        )
         self.input_text.focus_set()
 
     def _new_conversation_in_current_project(self) -> None:
@@ -4367,7 +4485,8 @@ class AITeamChatApp:
             proj.external_bindings = detect_project_bindings(resolved)
             self.store.update_project(proj, touch=True)
             for c in self.store.get_project_conversations(proj.id):
-                self.store.reset_conversation_sessions(c.id)
+                self.orchestrator.bump_session_epoch(c.id)
+                self.orchestrator.stop_conversation(c.id)
             self._update_header()
             self._refresh_drawer()
             self._refresh_project_tree()
@@ -4416,26 +4535,18 @@ class AITeamChatApp:
                 self.store.update_conversation(conv)
                 self._update_header()
                 self._refresh_project_tree()
-        elif action == "reset_session":
-            self.store.reset_conversation_sessions(conv.id)
-            notify(self.root, f"已重置「{conv.title}」的 CLI 续聊会话。", kind="success")
-        elif action == "clear":
-            if Dialogs.confirm(self.root, f"确定清空对话「{conv.title}」的全部记录吗？", title="清空对话", danger=True):
-                self.orchestrator.stop_conversation(conv.id)
-                self.store.clear_conversation_messages(conv.id)
-                if conv.id == self.active_conv_id:
-                    self._select_conversation(conv.id, force=True)
-                else:
-                    self._refresh_project_tree()
         elif action == "delete":
             if len(self.store.conversations) <= 1:
                 notify(self.root, "至少需要保留一条对话。", kind="warning")
                 return
             if Dialogs.confirm(self.root, f"确定删除对话「{conv.title}」吗？", title="删除对话", danger=True):
+                self.orchestrator.bump_session_epoch(conv.id)
                 self.orchestrator.stop_conversation(conv.id)
+                self._draft_attachments.pop(conv.id, None)
                 pid = conv.project_id
                 self.store.delete_conversation(conv.id)
                 if conv.id == self.active_conv_id:
+                    self.pending_attachments.clear()
                     rem = self.store.get_project_conversations(pid)
                     nxt = rem[0].id if rem else self._pick_initial_conversation_id()
                     self._select_conversation(nxt, force=True)
@@ -4451,27 +4562,6 @@ class AITeamChatApp:
         proj, _ = self._active_pair()
         if proj is not None:
             self._on_project_action(proj.id, "change_dir")
-
-    def _reset_current_sessions(self) -> None:
-        proj, conv = self._active_pair()
-        if proj is None or conv is None:
-            return
-        self.store.reset_conversation_sessions(conv.id)
-        sys_msg = ChatMessage(
-            id=new_id("msg"),
-            conversation_id=conv.id,
-            sender_type="system",
-            sender_id="system",
-            sender_name="系统",
-            content="已重置本对话的 CLI 续聊会话 ID，下一条消息将开启全新上下文",
-            timestamp=now_iso(),
-        )
-        self.store.append_message(sys_msg)
-        self.chat_area.add_message(sys_msg, {e.id: e for e in self.store.employees}, workdir=proj.workdir)
-        notify(self.root, "已重置当前对话的 CLI 续聊会话。", kind="success")
-
-    def _clear_current_chat(self) -> None:
-        self._on_conversation_action(self.active_conv_id, "clear")
 
     def _toggle_project_dispatch_mode(self) -> None:
         proj, _ = self._active_pair()
@@ -5094,25 +5184,17 @@ class AITeamChatApp:
         setattr(self.store.settings, key, value)
         self.store.save_settings()
 
-    def _apply_numeric_settings(self, timeout_s: str, ctx_s: str, max_chars_s: str = "") -> None:
+    def _apply_timeout(self, timeout_s: str) -> None:
         try:
             raw_t = int(timeout_s)
             t = 0 if raw_t <= 0 else max(30, min(1800, raw_t))
-            c = max(2, min(100, int(ctx_s)))
-            ch = (
-                max(2000, min(60000, int(max_chars_s)))
-                if str(max_chars_s).strip()
-                else self.store.settings.context_max_chars
-            )
         except ValueError:
             notify(self.root, "请输入有效的整数。", kind="warning")
             return
         self.store.settings.timeout_seconds = t
-        self.store.settings.context_messages = c
-        self.store.settings.context_max_chars = ch
         self.store.save_settings()
         t_desc = "不限超时（仅手动停止）" if t == 0 else f"无输出超时 {t} 秒"
-        notify(self.root, f"已保存：{t_desc}，上下文 {c} 条 / 上限 {ch} 字。", kind="success")
+        notify(self.root, f"已保存：{t_desc}。", kind="success")
 
     def _probe_engines_bg(self) -> None:
         res = detect_all_engines(self.store.settings, probe=True)
@@ -5247,6 +5329,8 @@ class AITeamChatApp:
                 self.store.settings.remote_prefix = self.remote_bridge.prefix
                 self.store.save_settings()
                 notify(self.root, f"手机远程服务已启动（端口 {port}），请用手机 App 扫码配对。", kind="success")
+                if self.remote_bridge.uses_custom_ssh and not self.remote_bridge.tunnel.active:
+                    self._start_or_restart_remote_tunnel(restart=False, silent=True)
             except Exception as exc:
                 notify(self.root, f"启动远程服务失败：{exc}", kind="danger")
         else:
@@ -5436,7 +5520,14 @@ class AITeamChatApp:
         def _work() -> None:
             ok, msg = self.remote_bridge.test_custom_remote(timeout=6.0)
             try:
-                self.root.after(0, lambda: notify(self.root, msg, kind="success" if ok else "warning", duration=4200))
+                self.root.after(
+                    0,
+                    lambda: (
+                        None
+                        if self._hidden_to_tray or self._quitting
+                        else notify(self.root, msg, kind="success" if ok else "warning", duration=4200)
+                    ),
+                )
             except (tk.TclError, RuntimeError):
                 pass
 
@@ -5489,11 +5580,11 @@ class AITeamChatApp:
 
             def _done() -> None:
                 self._remote_tunnel_busy = False
-                if err:
-                    if not silent:
+                if not silent and not self._hidden_to_tray and not self._quitting:
+                    if err:
                         notify(self.root, err, kind="danger", duration=4500)
-                elif not silent:
-                    notify(self.root, f"外网公网隧道已开启（{kind}）：{origin}", kind="success", duration=3500)
+                    else:
+                        notify(self.root, f"外网公网隧道已开启（{kind}）：{origin}", kind="success", duration=3500)
                 if self.active_page == "remote":
                     self._render_remote_page()
 
@@ -5533,6 +5624,8 @@ class AITeamChatApp:
 
     def _remote_on_pending_pair(self, req: PendingPairRequest) -> None:
         def _prompt() -> None:
+            if self._hidden_to_tray:
+                self._restore_from_tray()
             if self.active_page == "remote":
                 self._render_remote_page()
             dev = req.device
@@ -5680,14 +5773,41 @@ class AITeamChatApp:
                 convs = self.store.get_project_conversations(p.id)
                 convs_out = []
                 for c in convs:
-                    prev, last_ts = self.store.get_last_message_preview(c.id)
+                    summ = self.store.get_conversation_mobile_summary(c.id)
+                    last_ts = summ["last_ts"] or c.updated_at
+                    running_ids = self.orchestrator.get_running_employee_ids(c.id)
+                    running_names = [
+                        e.name for eid in running_ids
+                        if (e := self.store.get_employee(eid)) is not None
+                    ]
+                    last_emp_id = c.last_employee_id or c.bound_employee_id or (
+                        summ["last_sender_id"] if summ["last_sender_type"] == "agent" else ""
+                    )
+                    last_emp = self.store.get_employee(last_emp_id) if last_emp_id else None
+                    status_txt = self._conv_status.get(c.id) or ""
                     convs_out.append({
                         "id": c.id,
                         "project_id": c.project_id,
+                        "project_name": p.name,
                         "title": c.title,
-                        "preview": self._conv_status.get(c.id) or prev,
-                        "time_short": short_time(last_ts or c.updated_at),
+                        "pinned": bool(c.pinned),
+                        "unread": int(c.unread or 0),
+                        "preview": status_txt or summ["preview"],
+                        "last_preview": summ["preview"],
+                        "status_text": status_txt,
+                        "time_short": short_time(last_ts),
+                        "last_ts": last_ts,
+                        "last_seq": summ["last_seq"],
+                        "last_done_agent_seq": summ["last_done_agent_seq"],
+                        "last_done_agent_id": summ["last_done_agent_id"],
+                        "done_agent_seqs": summ["done_agent_seqs"],
                         "busy": self.orchestrator.is_conversation_busy(c.id),
+                        "running_employee_ids": running_ids,
+                        "running_employee_names": running_names,
+                        "last_employee_id": last_emp.id if last_emp else "",
+                        "last_employee_name": last_emp.name if last_emp else "",
+                        "last_employee_color": last_emp.color if last_emp else "",
+                        "last_employee_initials": last_emp.initials if last_emp else "",
                         "bound_employee_id": c.bound_employee_id,
                         "external_source": c.external_source,
                         "updated_at": c.updated_at,
@@ -5729,6 +5849,12 @@ class AITeamChatApp:
                 return {"error": "对话不存在", "messages": []}
             proj = self.store.get_project(conv.project_id)
             msgs = self.store.get_messages(conv.id)
+            summ = self.store.get_conversation_mobile_summary(conv.id)
+            running_ids = self.orchestrator.get_running_employee_ids(conv.id)
+            running_names = [
+                e.name for eid in running_ids
+                if (e := self.store.get_employee(eid)) is not None
+            ]
             return {
                 "conversation": {
                     "id": conv.id,
@@ -5736,8 +5862,14 @@ class AITeamChatApp:
                     "project_name": proj.name if proj else "",
                     "title": conv.title,
                     "workdir": proj.workdir if proj else "",
+                    "unread": int(conv.unread or 0),
                     "busy": self.orchestrator.is_conversation_busy(conv.id),
-                    "running_employee_ids": self.orchestrator.get_running_employee_ids(conv.id),
+                    "running_employee_ids": running_ids,
+                    "running_employee_names": running_names,
+                    "status_text": self._conv_status.get(conv.id, ""),
+                    "last_seq": summ["last_seq"],
+                    "last_done_agent_seq": summ["last_done_agent_seq"],
+                    "done_agent_seqs": summ["done_agent_seqs"],
                     "live_steerable_ids": self.orchestrator.get_live_steerable_employee_ids(conv.id),
                     "last_employee_id": conv.last_employee_id,
                     "bound_employee_id": conv.bound_employee_id,
@@ -5788,6 +5920,7 @@ class AITeamChatApp:
                 return {"ok": False, "error": "项目不存在"}
             if not text and not attachments:
                 return {"ok": False, "error": "消息内容不能为空"}
+            self._mark_conversation_read(conv.id, broadcast=True)
 
             busy = self.orchestrator.is_conversation_busy(conv.id)
             active_members = self._get_active_members(proj)
@@ -5914,6 +6047,14 @@ class AITeamChatApp:
             return {"ok": True, "employee": self._serialize_employee_for_mobile(updated)}
         return self._call_on_ui(_work)
 
+    def _remote_mark_read(self, conv_id: str) -> dict:
+        def _work() -> dict:
+            if not conv_id:
+                return {"ok": False, "error": "缺少会话 ID"}
+            self._mark_conversation_read(conv_id, broadcast=True)
+            return {"ok": True, "conversation_id": conv_id, "unread": 0}
+        return self._call_on_ui(_work)
+
     def _remote_stop_conversation(self, conv_id: str) -> dict:
         self.orchestrator.stop_conversation(conv_id)
         return {"ok": True}
@@ -5971,13 +6112,301 @@ class AITeamChatApp:
             return out
         return self._call_on_ui(_work)
 
-    def _on_close(self) -> None:
-        self._close_all_interactions()
+    # ------------------------------------------------------------------
+    # System Tray Resident Lifecycle
+    # ------------------------------------------------------------------
+    def _init_tray(self) -> None:
+        if sys.platform != "win32":
+            return
+        try:
+            ico = get_app_icon_ico()
+            tray = WindowsTrayIcon(
+                tooltip="AI 员工工作台",
+                icon_path=ico if ico.is_file() else None,
+                on_show=lambda: self._ui_calls.put(self._restore_from_tray),
+                on_hide=lambda: self._ui_calls.put(self._hide_to_tray),
+                on_quit=lambda: self._ui_calls.put(self._quit_app),
+                is_window_visible=self._is_window_visible_threadsafe,
+                on_notification_click=lambda cid: self._ui_calls.put(
+                    lambda c=cid: self._open_from_desktop_notification(c)
+                ),
+            )
+            if tray.start():
+                self.tray = tray
+                atexit.register(self._cleanup_tray_atexit)
+            else:
+                tray.stop()
+        except Exception:
+            self.tray = None
+
+    @staticmethod
+    def _clean_notification_preview(raw: str) -> str:
+        from .storage import _clean_preview_text
+        txt = _clean_preview_text(raw)
+        return txt[:120] + ("…" if len(txt) > 120 else "")
+
+    def _is_window_foreground_now(self) -> bool:
+        if self._hidden_to_tray or self._quitting or not self.root.winfo_exists():
+            return False
+        try:
+            if self.root.state() in ("withdrawn", "iconic"):
+                return False
+        except tk.TclError:
+            return False
+        hwnd = self._get_root_wrapper_hwnd()
+        return is_window_foreground(hwnd) if hwnd else False
+
+    def _is_pc_viewing_conv(self, conv_id: str) -> bool:
+        return (
+            bool(conv_id)
+            and self._is_window_foreground_now()
+            and self.active_page == "chats"
+            and conv_id == self.active_conv_id
+        )
+
+    def _mark_conversation_read(self, conv_id: str, *, broadcast: bool = True, refresh_tree: bool = True) -> bool:
+        if not conv_id:
+            return False
+        conv = self.store.get_conversation(conv_id)
+        if conv is None or not conv.unread:
+            return False
+        conv.unread = 0
+        self.store.update_conversation(conv)
+        if refresh_tree:
+            self._refresh_project_tree()
+        if broadcast and getattr(self, "remote_bridge", None) is not None:
+            self.remote_bridge.broadcast_event(
+                "conv_read",
+                {"conversation_id": conv.id, "unread": 0},
+            )
+        return True
+
+    def _on_root_focus_in(self, event=None) -> None:
+        if event is not None and event.widget is not self.root:
+            return
+        if self._hidden_to_tray or self._quitting:
+            return
+        if self.active_page == "chats" and self.active_conv_id:
+            self._mark_conversation_read(self.active_conv_id, broadcast=True)
+
+    def _maybe_show_desktop_notification(self, conv: Conversation, title: str, body: str) -> None:
+        if self._quitting or not getattr(self.store.settings, "desktop_notify", True):
+            return
+        tray = getattr(self, "tray", None)
+        if tray is None or not tray.active:
+            return
+        # Skip noisy popups only when the user is actively looking at this exact conversation in the foreground.
+        if self._is_pc_viewing_conv(conv.id):
+            return
+        tray.show_notification(title, body, payload=conv.id)
+
+    def _open_from_desktop_notification(self, conv_id: str) -> None:
+        if self._quitting or not self.root.winfo_exists():
+            return
+        self._restore_from_tray()
+        if self.active_page != "chats":
+            self._switch_page("chats")
+        if conv_id and self.store.get_conversation(conv_id) is not None:
+            self._select_conversation(conv_id)
+            self._mark_conversation_read(conv_id, broadcast=True)
+
+    def _stop_tray(self) -> None:
+        tray = getattr(self, "tray", None)
+        self.tray = None
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+
+    def _cleanup_tray_atexit(self) -> None:
+        self._stop_tray()
+        guard = getattr(self, "_instance_guard", None)
+        self._instance_guard = None
+        if guard is not None:
+            try:
+                guard.release()
+            except Exception:
+                pass
+
+    def _get_root_wrapper_hwnd(self) -> int:
+        if sys.platform != "win32" or not self.root.winfo_exists():
+            return 0
+        chrome = getattr(self, "chrome", None)
+        if chrome is not None and getattr(chrome, "attached", False) and getattr(chrome, "hwnd", None):
+            try:
+                if chrome.u.IsWindow(chrome.hwnd):
+                    return int(chrome.hwnd)
+            except Exception:
+                pass
+        try:
+            client = int(self.root.winfo_id())
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.GetParent.argtypes = [ctypes.wintypes.HWND]
+            u32.GetParent.restype = ctypes.wintypes.HWND
+            parent = u32.GetParent(client)
+            return int(parent or client)
+        except Exception:
+            return 0
+
+    def _is_window_visible_threadsafe(self) -> bool:
+        if self._hidden_to_tray or self._quitting:
+            return False
+        chrome = getattr(self, "chrome", None)
+        hwnd = getattr(chrome, "hwnd", None) if chrome is not None else None
+        if hwnd:
+            try:
+                return bool(chrome.u.IsWindowVisible(hwnd))
+            except Exception:
+                pass
+        return True
+
+    @staticmethod
+    def _set_dwm_cloak(hwnd: int, on: bool) -> None:
+        if sys.platform != "win32" or not hwnd:
+            return
+        try:
+            dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
+            dwm.DwmSetWindowAttribute.argtypes = [
+                ctypes.wintypes.HWND,
+                ctypes.wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.wintypes.DWORD,
+            ]
+            val = ctypes.c_int(1 if on else 0)
+            dwm.DwmSetWindowAttribute(hwnd, 13, ctypes.byref(val), 4)
+        except Exception:
+            pass
+
+    def _hide_to_tray(self) -> None:
+        if self._quitting or not self.root.winfo_exists():
+            return
+        self._close_mention_popup()
+        self._close_emp_quick_switcher()
+        tip = getattr(self.root, "_tkwebui_active_tooltip", None)
+        if tip is not None:
+            try:
+                tip.hide()
+            except Exception:
+                pass
+
+        hwnd = self._get_root_wrapper_hwnd()
+        was_zoomed = False
+        if hwnd:
+            was_zoomed = is_window_maximized(hwnd)
+        else:
+            try:
+                was_zoomed = self.root.state() == "zoomed"
+            except tk.TclError:
+                was_zoomed = False
+        self._tray_restore_zoomed = was_zoomed
+
+        chrome = getattr(self, "chrome", None)
+        if chrome is not None:
+            try:
+                chrome.paint_control("close", False)
+            except Exception:
+                pass
+
+        self._hidden_to_tray = True
         try:
             self.root.withdraw()
         except tk.TclError:
             pass
+
+    def _restore_from_tray(self) -> None:
+        if self._quitting or not self.root.winfo_exists():
+            return
+        chrome = getattr(self, "chrome", None)
+        try:
+            st = self.root.state()
+        except tk.TclError:
+            return
+        was_hidden = self._hidden_to_tray or st == "withdrawn"
+        self._hidden_to_tray = False
+
+        if was_hidden:
+            cloaked_hwnds: list[int] = []
+            try:
+                old_hwnd = self._get_root_wrapper_hwnd()
+                if old_hwnd:
+                    self._set_dwm_cloak(old_hwnd, True)
+                    cloaked_hwnds.append(old_hwnd)
+                self.root.deiconify()
+                if self._tray_restore_zoomed:
+                    self.root.state("zoomed")
+                self.root.update()
+                if chrome is not None:
+                    if not getattr(chrome, "attached", False):
+                        chrome.attach()
+                    chrome.refresh_cache()
+                    chrome.paint_control("close", False)
+                    chrome.paint_control("maximize", False)
+                new_hwnd = self._get_root_wrapper_hwnd()
+                if new_hwnd and new_hwnd not in cloaked_hwnds:
+                    cloaked_hwnds.append(new_hwnd)
+            finally:
+                for h in cloaked_hwnds:
+                    self._set_dwm_cloak(h, False)
+        elif st == "iconic":
+            hwnd = self._get_root_wrapper_hwnd()
+            if hwnd and sys.platform == "win32":
+                bring_window_to_front(hwnd, keep_topmost=bool(getattr(chrome, "pinned", False)))
+            else:
+                try:
+                    self.root.deiconify()
+                except tk.TclError:
+                    pass
+            self.root.update_idletasks()
+            if chrome is not None:
+                chrome.refresh_cache()
+
+        hwnd = self._get_root_wrapper_hwnd()
+        keep_topmost = bool(getattr(chrome, "pinned", False))
+        if hwnd and sys.platform == "win32":
+            bring_window_to_front(hwnd, keep_topmost=keep_topmost)
+        try:
+            self.root.lift()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        if chrome is not None:
+            try:
+                chrome.schedule_cache()
+            except Exception:
+                pass
+        self._force_clean_redraw()
+        if self.active_page == "chats" and self.active_conv_id:
+            self._mark_conversation_read(self.active_conv_id, broadcast=True)
+        if self._interaction_queue:
+            self.root.after(20, self._pump_interaction_queue)
+
+    def _on_close(self) -> None:
+        if self.tray is not None and self.tray.active:
+            self._hide_to_tray()
+            return
+        self._quit_app()
+
+    def _quit_app(self) -> None:
+        if self._quitting:
+            return
+        self._quitting = True
+        self._stop_tray()
+        for attr in ("_poll_job", "_resize_job", "_stream_flush_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                setattr(self, attr, None)
+                try:
+                    self.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+        self._close_all_interactions()
+        self._close_mention_popup()
         self._close_emp_quick_switcher()
+        try:
+            self.root.withdraw()
+        except tk.TclError:
+            pass
         self.remote_bridge.stop()
         for token, _ in self._quota_jobs.values():
             token.cancel()
@@ -5985,4 +6414,14 @@ class AITeamChatApp:
         self.store.close()
         if hasattr(self, "chrome"):
             self.chrome.detach()
-        self.root.destroy()
+        guard = getattr(self, "_instance_guard", None)
+        self._instance_guard = None
+        if guard is not None:
+            try:
+                guard.release()
+            except Exception:
+                pass
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass

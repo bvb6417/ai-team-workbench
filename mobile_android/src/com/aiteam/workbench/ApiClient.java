@@ -53,7 +53,7 @@ public final class ApiClient {
     }
 
     public interface DownloadProgress {
-        void onProgress(long downloaded, long total);
+        void onProgress(long downloaded, long total, String route);
     }
 
     public interface UploadProgress {
@@ -172,11 +172,45 @@ public final class ApiClient {
     private volatile HttpURLConnection sseConn = null;
     private volatile Thread sseThread = null;
     private volatile SseListener activeSseListener = null;
+    private final P2pClient p2p;
 
     public ApiClient(Context context, DeviceIdentity identity) {
         this.ctx = context.getApplicationContext();
         this.identity = identity;
         this.prefs = this.ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        this.p2p = new P2pClient((p2pUp, rttMs, peerIp) -> {
+            SseListener listener = activeSseListener;
+            if (listener != null && sseConnected && "wan".equals(activeMode)) {
+                listener.onConnectionState(p2pUp ? "p2p" : "wan", activeBaseUrl);
+            }
+        });
+    }
+
+    public boolean isP2pActive() {
+        return "wan".equals(activeMode) && p2p.isConnected();
+    }
+
+    public String getEffectiveMode() {
+        if ("wan".equals(activeMode) && p2p.isConnected()) return "p2p";
+        return activeMode;
+    }
+
+    public void resetP2pCooldown() {
+        p2p.resetCooldown();
+    }
+
+    private void ensureP2pIfWan(boolean force) {
+        if (!"wan".equals(activeMode)) {
+            if (p2p.isConnected()) p2p.disconnect();
+            return;
+        }
+        if (force) p2p.resetCooldown();
+        p2p.connectAsync(bodyJson -> {
+            HttpResult res = signedRequest("POST", "api/p2p/handshake",
+                    bodyJson.getBytes(StandardCharsets.UTF_8), null, 8000, false);
+            if (res == null || res.code != 200) return null;
+            return new JSONObject(res.bodyText());
+        }, force);
     }
 
     public boolean isPaired() {
@@ -191,8 +225,12 @@ public final class ApiClient {
             o.put("lan", prefs.getString("lan", ""));
             o.put("wan", prefs.getString("wan", ""));
             o.put("device_name", prefs.getString("device_name", identity.getDefaultDeviceName()));
-            o.put("mode", activeMode);
+            o.put("mode", getEffectiveMode());
             o.put("active_url", activeBaseUrl);
+            o.put("p2p_active", isP2pActive());
+            o.put("p2p_rtt_ms", p2p.getRttMs());
+            o.put("p2p_status", p2p.getStatus());
+            o.put("p2p_peer", p2p.getPeerIp());
         } catch (Exception ignored) {
         }
         return o;
@@ -210,6 +248,7 @@ public final class ApiClient {
 
     public void clearHost() {
         stopSse();
+        p2p.disconnect();
         activeBaseUrl = "";
         activeMode = "";
         lastProbeMs = 0L;
@@ -712,6 +751,43 @@ public final class ApiClient {
             return new HttpResult(0, null, "", isPaired() ? "电脑地址不可达，请检查网络或重扫电脑端当前二维码" : "尚未配对电脑");
         }
 
+        // Fast path: direct domestic UDP P2P upload when connected over WAN!
+        if (!"lan".equals(activeMode) && p2p.isConnected() && knownSize > 0L && knownSize <= 100L * 1024L * 1024L) {
+            if (progress != null) progress.onProgress(0, knownSize, 0, "start", "P2P 直连上传中…");
+            try (InputStream p2pIn = ctx.getContentResolver().openInputStream(uri)) {
+                if (p2pIn != null) {
+                    P2pClient.UploadOutcome upRes = p2p.uploadFromStream(
+                            p2pIn,
+                            displayName,
+                            knownSize,
+                            convId,
+                            (done, total, bps) -> {
+                                if (progress != null) {
+                                    progress.onProgress(done, Math.max(knownSize, total), bps, "progress", "P2P 直连");
+                                }
+                            },
+                            handle.cancelled
+                    );
+                    if (handle.cancelled.get()) {
+                        return new HttpResult(0, null, "", "CANCELLED");
+                    }
+                    if (upRes.transportOk) {
+                        byte[] rb = upRes.bodyJson.getBytes(StandardCharsets.UTF_8);
+                        if (upRes.ok) {
+                            return new HttpResult(200, rb, "application/json; charset=utf-8", null);
+                        }
+                        return new HttpResult(upRes.code > 0 ? upRes.code : 400, rb, "application/json; charset=utf-8", upRes.error);
+                    }
+                }
+            } catch (Exception ignored) {
+                if (handle.cancelled.get()) {
+                    return new HttpResult(0, null, "", "CANCELLED");
+                }
+            }
+            // Fall through seamlessly to chunked HTTPS upload if P2P dropped mid-way
+            if (progress != null) progress.onProgress(0, knownSize, 0, "progress", "已切换公网通道继续上传…");
+        }
+
         // 1. Init chunked upload session on PC
         String serverUploadId = "";
         int serverChunkSize = 512 * 1024;
@@ -926,7 +1002,8 @@ public final class ApiClient {
         try {
             String cleaned = cleanRemotePath(remotePath);
             String q = "api/files?path=" + URLEncoder.encode(cleaned, "UTF-8")
-                    + "&conv_id=" + URLEncoder.encode(convId == null ? "" : convId, "UTF-8");
+                    + "&conv_id=" + URLEncoder.encode(convId == null ? "" : convId, "UTF-8")
+                    + ("__host__".equals(convId) ? "&scope=host" : "");
             HttpResult r = signedRequest("GET", q, null, null, 25000);
             if (r.code == 200 && r.body != null && r.body.length > 0) {
                 String mime = (r.contentType != null && r.contentType.startsWith("image/"))
@@ -952,10 +1029,17 @@ public final class ApiClient {
 
     /**
      * Fetches an image (fast compressed thumbnail for chat bubbles OR full uncompressed original
-     * for Lightbox HD) using persistent disk cache first, with automatic retry on transient WAN glitches.
+     * for Lightbox HD) using persistent disk cache first, P2P UDP direct tunnel when on WAN,
+     * and automatic retry/fallback on HTTPS.
      */
     public ImageFetchResult fetchImageToCacheEx(LocalCache cache, String remotePath, String convId,
                                                 boolean thumb, boolean forceRefresh) {
+        return fetchImageToCacheEx(cache, remotePath, convId, thumb, forceRefresh, null);
+    }
+
+    public ImageFetchResult fetchImageToCacheEx(LocalCache cache, String remotePath, String convId,
+                                                boolean thumb, boolean forceRefresh,
+                                                P2pClient.TransferProgress progress) {
         String cleaned = cleanRemotePath(remotePath);
         if (cleaned.isEmpty()) return new ImageFetchResult("", 400, "图片路径为空");
         if (cache != null && !forceRefresh) {
@@ -964,6 +1048,37 @@ public final class ApiClient {
                     : cache.getCachedFullImageUrl(convId, cleaned);
             if (!hit.isEmpty()) return new ImageFetchResult(hit, 200, "");
         }
+
+        // Fast path: direct AES-GCM UDP P2P stream straight to disk cache (zero OOM even for 30 MB PNG!)
+        if (cache != null && !"lan".equals(activeMode) && p2p.isConnected()) {
+            File tmpFile = cache.createTempImageFile();
+            try {
+                P2pClient.DownloadOutcome p2pRes;
+                try (FileOutputStream fos = new FileOutputStream(tmpFile)) {
+                    p2pRes = p2p.downloadToStream(cleaned, convId, thumb, 960, fos, progress, null);
+                }
+                if (p2pRes.transportOk) {
+                    if (p2pRes.fileOk && tmpFile.length() > 0) {
+                        String url = cache.commitImageTempFile(convId, cleaned, thumb, p2pRes.mime, tmpFile);
+                        if (!url.isEmpty()) {
+                            return new ImageFetchResult(forceRefresh ? (url + "?t=" + System.currentTimeMillis()) : url, 200, "");
+                        }
+                    } else {
+                        try { tmpFile.delete(); } catch (Exception ignored) {}
+                        if (p2pRes.code == 404) {
+                            return new ImageFetchResult("", 404, "原图不存在或已被移动");
+                        }
+                        return new ImageFetchResult("", p2pRes.code, p2pRes.error.isEmpty() ? "加载失败" : p2pRes.error);
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (tmpFile.exists()) {
+                    try { tmpFile.delete(); } catch (Exception ignored) {}
+                }
+            }
+        }
+
         int lastCode = 0;
         String lastErr = "网络超时";
         int readTimeout = thumb ? 25000 : 50000;
@@ -971,6 +1086,7 @@ public final class ApiClient {
             try {
                 String q = "api/files?path=" + URLEncoder.encode(cleaned, "UTF-8")
                         + "&conv_id=" + URLEncoder.encode(convId == null ? "" : convId, "UTF-8")
+                        + ("__host__".equals(convId) ? "&scope=host" : "")
                         + (thumb ? "&thumb=1&w=960" : "");
                 Map<String, String> hdrs = new HashMap<>();
                 hdrs.put("Accept-Encoding", "identity");
@@ -1020,7 +1136,8 @@ public final class ApiClient {
         String cleaned = cleanRemotePath(remotePath);
         if (cleaned.isEmpty()) throw new Exception("文件路径为空");
         String q = "api/files?path=" + URLEncoder.encode(cleaned, "UTF-8")
-                + "&conv_id=" + URLEncoder.encode(convId == null ? "" : convId, "UTF-8");
+                + "&conv_id=" + URLEncoder.encode(convId == null ? "" : convId, "UTF-8")
+                + ("__host__".equals(convId) ? "&scope=host" : "");
 
         String norm = cleaned.replace('\\', '/');
         String fname = norm.contains("/") ? norm.substring(norm.lastIndexOf('/') + 1) : norm;
@@ -1070,7 +1187,7 @@ public final class ApiClient {
                         doneCv.put(MediaStore.MediaColumns.IS_PENDING, 0);
                         ctx.getContentResolver().update(createdUri, doneCv, null, null);
                     }
-                    if (progress != null) progress.onProgress(total, total);
+                    if (progress != null) progress.onProgress(total, total, "保存");
                     return new DownloadResult(createdUri, displayPath, fname, mime, total);
                 } catch (Exception ignored) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
@@ -1086,63 +1203,41 @@ public final class ApiClient {
         String base = resolveBaseUrl(false);
         if (base.isEmpty()) throw new Exception(isPaired() ? "电脑地址不可达，请检查网络或重扫电脑端当前二维码" : "尚未配对电脑");
 
-        Exception lastErr = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            HttpURLConnection conn = null;
+        File tmpDl = File.createTempFile("transfer_", ".part", ctx.getCacheDir());
+        try {
+            // Re-evaluate the transport while HTTP is streaming. Try UDP once per file.
+            if ("wan".equals(activeMode) && sseRunning.get()) ensureP2pIfWan(false);
+            String mime = isP2pActive() ? null : fetchFileHttp(base, q, tmpDl, progress, true);
+            if (mime == null) {
+                File direct = tmpDl.length() == 0 ? tmpDl :
+                        File.createTempFile("direct_", ".part", ctx.getCacheDir());
+                try {
+                    P2pClient.DownloadOutcome result;
+                    try (FileOutputStream fos = new FileOutputStream(direct)) {
+                        result = p2p.downloadToStream(cleaned, convId, false, 0, fos,
+                                (done, total, bps) -> {
+                                    if (progress != null) progress.onProgress(done, total, "P2P");
+                                }, null);
+                    }
+                    if (result.transportOk) {
+                        if (!result.fileOk) throw new Exception(result.error.isEmpty()
+                                ? "下载失败 (HTTP " + result.code + ")" : result.error);
+                        mime = result.mime;
+                    }
+                    if (direct != tmpDl && (mime != null || direct.length() > tmpDl.length())) {
+                        java.nio.file.Files.move(direct.toPath(), tmpDl.toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } finally {
+                    if (direct != tmpDl) direct.delete();
+                }
+                if (mime == null) mime = fetchFileHttp(base, q, tmpDl, progress, false);
+            }
+            long total = tmpDl.length();
+            boolean toPics = saveToGallery && mime.startsWith("image/");
             Uri createdUri = null;
             File createdFile = null;
             try {
-                String ts = String.valueOf(System.currentTimeMillis() / 1000L);
-                String nonce = randomNonce();
-                String bodyHash = DeviceIdentity.sha256Hex(new byte[0]);
-                String canonical = "GET\napi/files\n" + ts + "\n" + nonce + "\n" + bodyHash;
-                String sig = identity.signBase64(canonical.getBytes(StandardCharsets.UTF_8));
-
-                URL url = new URL(base + "/" + q);
-                conn = openConnection(url);
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(5000);
-                conn.setReadTimeout(60000);
-                conn.setDoInput(true);
-                conn.setRequestProperty("X-Device-Id", identity.getDeviceId());
-                conn.setRequestProperty("X-Timestamp", ts);
-                conn.setRequestProperty("X-Nonce", nonce);
-                conn.setRequestProperty("X-Signature", sig);
-                conn.setRequestProperty("Accept-Encoding", "identity");
-                conn.setRequestProperty("X-Pinggy-No-Screen", "1");
-                if (attempt > 0 || System.currentTimeMillis() < freshSocketUntilMs) {
-                    conn.setRequestProperty("Connection", "close");
-                }
-
-                int code = conn.getResponseCode();
-                if (code == 401) {
-                    String errBody = readSmallStream(conn.getErrorStream());
-                    if (isTrulyRevoked(401, errBody)) {
-                        throw new Exception("设备信任已被吊销 (HTTP 401)");
-                    }
-                    if (attempt == 0) continue;
-                    throw new Exception("鉴权失败 (HTTP 401)");
-                }
-                if (code != 200) {
-                    String errBody = readSmallStream(conn.getErrorStream());
-                    String detail = "";
-                    try {
-                        detail = new JSONObject(errBody).optString("error", "");
-                    } catch (Exception ignored) {
-                    }
-                    throw new Exception(detail.isEmpty() ? ("下载失败 (HTTP " + code + ")") : (detail + " (HTTP " + code + ")"));
-                }
-
-                String ctype = conn.getContentType();
-                String mime = (ctype != null && !ctype.isEmpty())
-                        ? ctype.split(";")[0].trim() : "application/octet-stream";
-                long total = conn.getContentLengthLong();
-                String enc = conn.getContentEncoding();
-                InputStream rawIs = conn.getInputStream();
-                InputStream is = (enc != null && enc.toLowerCase().contains("gzip"))
-                        ? new GZIPInputStream(rawIs) : rawIs;
-
-                boolean toPics = saveToGallery && mime.startsWith("image/");
                 OutputStream os;
                 String displayPath;
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1175,39 +1270,138 @@ public final class ApiClient {
                     os = new FileOutputStream(createdFile);
                     displayPath = createdFile.getAbsolutePath();
                 }
+                try (InputStream in = new FileInputStream(tmpDl); OutputStream out = os) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                    out.flush();
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
+                    ContentValues doneCv = new ContentValues();
+                    doneCv.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    ctx.getContentResolver().update(createdUri, doneCv, null, null);
+                }
+                if (progress != null) progress.onProgress(total, total, "保存");
+                return new DownloadResult(createdUri, displayPath, fname, mime, total);
+            } catch (Exception saveErr) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
+                    try { ctx.getContentResolver().delete(createdUri, null, null); } catch (Exception ignored) {}
+                } else if (createdFile != null && createdFile.exists()) {
+                    try { createdFile.delete(); } catch (Exception ignored) {}
+                }
+                throw saveErr;
+            }
+        } finally {
+            tmpDl.delete();
+        }
+    }
 
-                long downloaded = 0L;
+    private static String prefixHash(File file) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) != -1) digest.update(buf, 0, n);
+        }
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : digest.digest()) hex.append(String.format("%02x", b & 255));
+        return hex.toString();
+    }
+
+    private String fetchFileHttp(String base, String q, File tmpDl, DownloadProgress progress, boolean allowUpgrade) throws Exception {
+        Exception lastErr = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HttpURLConnection conn = null;
+            try {
+                long offset = tmpDl.length();
+                String hash = offset > 0 ? prefixHash(tmpDl) : "";
+                String ts = String.valueOf(System.currentTimeMillis() / 1000L);
+                String nonce = randomNonce();
+                String bodyHash = DeviceIdentity.sha256Hex(new byte[0]);
+                String canonical = "GET\napi/files\n" + ts + "\n" + nonce + "\n" + bodyHash;
+                String sig = identity.signBase64(canonical.getBytes(StandardCharsets.UTF_8));
+
+                URL url = new URL(base + "/" + q);
+                conn = openConnection(url);
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(20000);
+                conn.setDoInput(true);
+                conn.setRequestProperty("X-Device-Id", identity.getDeviceId());
+                conn.setRequestProperty("X-Timestamp", ts);
+                conn.setRequestProperty("X-Nonce", nonce);
+                conn.setRequestProperty("X-Signature", sig);
+                conn.setRequestProperty("Accept-Encoding", "identity");
+                conn.setRequestProperty("X-Pinggy-No-Screen", "1");
+                if (attempt > 0 || System.currentTimeMillis() < freshSocketUntilMs) {
+                    conn.setRequestProperty("Connection", "close");
+                }
+
+                if (offset > 0) {
+                    conn.setRequestProperty("Range", "bytes=" + offset + "-");
+                    conn.setRequestProperty("X-Prefix-SHA256", hash);
+                }
+                int code = conn.getResponseCode();
+                if (code == 401) {
+                    String errBody = readSmallStream(conn.getErrorStream());
+                    if (isTrulyRevoked(401, errBody)) {
+                        throw new Exception("设备信任已被吊销 (HTTP 401)");
+                    }
+                    if (attempt == 0) continue;
+                    throw new Exception("鉴权失败 (HTTP 401)");
+                }
+                if (code != 200 && code != 206) {
+                    String errBody = readSmallStream(conn.getErrorStream());
+                    String detail = "";
+                    try {
+                        detail = new JSONObject(errBody).optString("error", "");
+                    } catch (Exception ignored) {
+                    }
+                    throw new Exception(detail.isEmpty() ? ("下载失败 (HTTP " + code + ")") : (detail + " (HTTP " + code + ")"));
+                }
+
+                if (conn.getContentEncoding() != null && !"identity".equalsIgnoreCase(conn.getContentEncoding()))
+                    throw new java.io.IOException("下载编码与请求不符");
+                long length = conn.getContentLengthLong();
+                if (code == 206) {
+                    long end = offset + length;
+                    String expected = "bytes " + offset + "-" + (end - 1) + "/" + end;
+                    if (offset <= 0 || length <= 0 || !expected.equals(conn.getHeaderField("Content-Range"))
+                            || !hash.equals(conn.getHeaderField("X-Prefix-SHA256")))
+                        throw new java.io.IOException("续传校验失败");
+                } else {
+                    offset = 0;
+                }
+                long total = length < 0 ? -1 : offset + length;
+                String ctype = conn.getContentType();
+                String mime = ctype == null ? "application/octet-stream" : ctype.split(";")[0].trim();
+                boolean wan = base.startsWith("https://");
+                long downloaded = offset;
                 long lastCbMs = 0L;
-                try (InputStream in = is; OutputStream out = os) {
+                try (InputStream in = conn.getInputStream(); OutputStream out = new FileOutputStream(tmpDl, offset > 0)) {
                     byte[] buf = new byte[65536];
                     int n;
                     while ((n = in.read(buf)) != -1) {
                         out.write(buf, 0, n);
                         downloaded += n;
+                        // Switch only early enough to justify fetching the prefix again.
+                        if (allowUpgrade && wan && isP2pActive() && total - downloaded > 131072
+                                && downloaded < total / 2) return null;
                         if (progress != null) {
                             long now = System.currentTimeMillis();
                             if (now - lastCbMs >= 160L) {
                                 lastCbMs = now;
-                                progress.onProgress(downloaded, total);
+                                progress.onProgress(downloaded, total, wan ? "公网" : "局域网");
                             }
                         }
                     }
                     out.flush();
                 }
 
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
-                    ContentValues doneCv = new ContentValues();
-                    doneCv.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                    ctx.getContentResolver().update(createdUri, doneCv, null, null);
-                }
-                if (progress != null) progress.onProgress(downloaded, total > 0 ? total : downloaded);
-                return new DownloadResult(createdUri, displayPath, fname, mime, downloaded);
+                if (total >= 0 && downloaded != total)
+                    throw new java.io.IOException("文件接收不完整");
+                return mime;
             } catch (Exception e) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && createdUri != null) {
-                    try { ctx.getContentResolver().delete(createdUri, null, null); } catch (Exception ignored) {}
-                } else if (createdFile != null && createdFile.exists()) {
-                    try { createdFile.delete(); } catch (Exception ignored) {}
-                }
                 lastErr = e;
                 // Only retry on network/IO failure (not HTTP 404 or explicit revocation)
                 if (attempt == 0 && e.getMessage() != null && !e.getMessage().contains("HTTP 4")) {
@@ -1319,6 +1513,7 @@ public final class ApiClient {
      */
     public void onBackgrounded() {
         stopSse();
+        p2p.disconnect();
     }
 
     /**
@@ -1327,6 +1522,7 @@ public final class ApiClient {
      */
     public void wakeUpNow() {
         if (!prefs.getBoolean("paired", false)) return;
+        p2p.resetCooldown();
         freshSocketUntilMs = System.currentTimeMillis() + 1800L;
         SseListener listener = activeSseListener;
         if (listener == null) return;
@@ -1359,6 +1555,8 @@ public final class ApiClient {
         networkChangePending = true;
         lastProbeMs = 0L;
         freshSocketUntilMs = System.currentTimeMillis() + 2500L;
+        p2p.disconnect();
+        p2p.resetCooldown();
         if (!sseRunning.get()) return;
         wakeRequested.set(true);
         HttpURLConnection c = sseConn;
@@ -1380,6 +1578,7 @@ public final class ApiClient {
         sseRunning.set(false);
         sseConnected = false;
         wakeRequested.set(false);
+        p2p.disconnect();
         HttpURLConnection c = sseConn;
         sseConn = null;
         if (c != null) {
@@ -1481,13 +1680,17 @@ public final class ApiClient {
                 consecutiveProbeFailures = 0;
                 networkChangePending = false;
                 backoffMs = 300;
-                listener.onConnectionState(activeMode.isEmpty() ? "connected" : activeMode, base);
+                ensureP2pIfWan(false);
+                String effMode = getEffectiveMode();
+                listener.onConnectionState(effMode.isEmpty() ? "connected" : effMode, base);
 
                 BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8));
                 String curEvent = "update";
                 StringBuilder curData = new StringBuilder();
                 String line;
                 while (sseRunning.get() && (line = br.readLine()) != null) {
+                    // Includes the 8s SSE heartbeat. connectAsync enforces cooldown and single flight.
+                    if (line.isEmpty() && sseRunning.get()) ensureP2pIfWan(false);
                     if (line.isEmpty()) {
                         if (curData.length() > 0) {
                             String ev = curEvent;

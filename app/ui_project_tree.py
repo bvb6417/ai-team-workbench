@@ -566,9 +566,7 @@ class ProjectTreeCanvas(ttk.Frame):
                 command=lambda: self.on_conversation_action(cid, "toggle_pin"),
             )
             menu.add_command(label="重命名对话", command=lambda: self.on_conversation_action(cid, "rename"))
-            menu.add_command(label="重置 CLI 续聊会话", command=lambda: self.on_conversation_action(cid, "reset_session"))
             menu.add_separator()
-            menu.add_command(label="清空对话记录", command=lambda: self.on_conversation_action(cid, "clear"))
             menu.add_command(label="删除此对话", command=lambda: self.on_conversation_action(cid, "delete"))
         menu.tk_popup(event.x_root, event.y_root)
 

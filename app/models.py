@@ -3,8 +3,28 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 import uuid
+
+
+IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
+READ_TOOLS = frozenset({"read", "read_file", "readfile", "view_file", "view_image", "imageview", "image_view", "read_image"})
+
+
+def read_image_path(step: dict[str, Any]) -> str:
+    """Only explicit, successful file reads qualify. Ignore command text and tool output."""
+    if (step.get("kind") != "tool" or step.get("status") != "done"
+            or str(step.get("name") or "").lower() not in READ_TOOLS):
+        return ""
+    path = str(step.get("detail") or "").partition("\n")[0].strip().strip("<>\"'")
+    if path.lower().startswith("file:///"):
+        path = path[8:]
+    local = unquote(path).replace("\\", "/")
+    if not local or any(c in local for c in ("\0", "\n", "\r", "://")) or local.startswith("//"):
+        return ""
+    return path if Path(path).suffix.lower() in IMAGE_EXTS else ""
 
 
 BUILTIN_EMPLOYEE_IDS = frozenset({"emp_agy", "emp_codex", "emp_claude", "emp_deepseek"})
@@ -268,9 +288,8 @@ class AppSettings:
     user_avatar_path: str = ""
     default_workdir: str = ""
     timeout_seconds: int = 0
-    context_messages: int = 16
-    context_max_chars: int = 12000
     use_session_resume: bool = True
+    desktop_notify: bool = True
     simulation_mode: bool = False
     proxy_url: str = ""  # optional explicit proxy URL; empty = use system network environment
     remote_enabled: bool = False

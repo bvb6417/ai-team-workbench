@@ -23,7 +23,7 @@ from .engines import LocalEngineProfile, detect_local_cli_profile, format_effort
 from .external_history import group_external_by_project, list_external_conversations
 from .models import ENGINE_META, Employee, new_id
 from .paths import create_managed_workspace_dir, get_app_dir
-from .ui_chat_area import open_path_default, reveal_in_explorer
+from .ui_chat_area import copy_file_to_clipboard, open_path_default, reveal_in_explorer
 from .ui_icons import make_avatar, vector_icon
 
 
@@ -109,10 +109,21 @@ class ImagePreviewDialog(Modal):
         ).pack(side="left")
         ttk.Button(
             self.actions,
+            text="复制文件",
+            command=self._copy_image_file,
+        ).pack(side="left", padx=(px(8), 0))
+        ttk.Button(
+            self.actions,
             text="系统默认程序打开",
             command=lambda: open_path_default(self._image_path),
         ).pack(side="left", padx=(px(8), 0))
         self.primary.configure(text="关闭", command=self.close)
+
+    def _copy_image_file(self) -> None:
+        if copy_file_to_clipboard(self._image_path):
+            notify(self, f"已复制文件到剪贴板：{Path(self._image_path).name}", kind="success")
+        else:
+            notify(self, f"复制文件失败：{self._image_path}", kind="warning")
 
 
 class MentionPopup(tk.Toplevel):

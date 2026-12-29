@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+import ctypes
 from dataclasses import dataclass, field
+from datetime import datetime
 import gzip
 import hashlib
 import html
@@ -26,7 +28,9 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import shutil
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -42,7 +46,8 @@ except Exception:  # pragma: no cover
     Image = None  # type: ignore[assignment]
     ImageOps = None  # type: ignore[assignment]
 
-from .models import TrustedDevice, now_iso
+from .models import IMAGE_EXTS, TrustedDevice, now_iso, read_image_path, short_time
+from .p2p_udp import P2PManager
 from .paths import get_data_dir
 from .remote_tunnel import (
     RemoteTunnelBridge,
@@ -66,7 +71,6 @@ COMPRESSIBLE_EXTS = frozenset({
     ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".html", ".htm",
     ".xml", ".svg", ".log", ".py", ".js", ".ts", ".css", ".yaml", ".yml", ".sql",
 })
-THUMB_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 _MD_LINK_RE = re.compile(r"!?\[[^\]]+\]\(((?:[^()\n]|\([^()\n]*\))+)\)")
 _MAX_THUMB_CACHE = 96
 
@@ -358,6 +362,13 @@ class _MobileAPIHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
+            m_read = re.fullmatch(r"api/conversations/([^/]+)/read", route)
+            if method == "POST" and m_read:
+                conv_id = unquote(m_read.group(1))
+                res = bridge.dispatch_mark_read(conv_id)
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
             m_retry = re.fullmatch(r"api/conversations/([^/]+)/retry", route)
             if method == "POST" and m_retry:
                 conv_id = unquote(m_retry.group(1))
@@ -476,11 +487,30 @@ class _MobileAPIHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": False, "error": err or "TTS 合成失败"}, code)
                 return
 
+            if method == "POST" and route == "api/p2p/handshake":
+                payload = json.loads(body.decode("utf-8") or "{}")
+                res = bridge.p2p.handle_handshake(dev.device_id, payload)
+                self._send_json(res)
+                return
+
+            if method == "GET" and route == "api/fs/list":
+                req_path = (query.get("path") or [""])[0]
+                sort_by = (query.get("sort") or ["name"])[0]
+                q_str = (query.get("q") or [""])[0]
+                show_hidden = (query.get("show_hidden") or ["0"])[0].lower() in ("1", "true", "yes")
+                res = bridge.list_host_directory(req_path, sort_by=sort_by, query=q_str, show_hidden=show_hidden)
+                self._send_json(res, 200 if res.get("ok") else int(res.get("code") or 400))
+                return
+
             if method == "GET" and route == "api/files":
                 req_path = (query.get("path") or [""])[0]
                 conv_id = (query.get("conv_id") or [""])[0]
+                scope = (query.get("scope") or [""])[0].strip().lower()
                 want_thumb = (query.get("thumb") or [""])[0].lower() in ("1", "true", "yes")
-                fpath = bridge.resolve_allowed_file(req_path, conv_id)
+                if scope == "host" or conv_id == "__host__":
+                    fpath = bridge.resolve_host_file(req_path)
+                else:
+                    fpath = bridge.resolve_allowed_file(req_path, conv_id)
                 if fpath is None or not fpath.is_file():
                     self._send_json({"error": "文件不存在或无权访问", "code": "FILE_NOT_FOUND"}, 404)
                     return
@@ -495,7 +525,7 @@ class _MobileAPIHandler(BaseHTTPRequestHandler):
                         max_w = int((query.get("w") or ["960"])[0])
                     except ValueError:
                         max_w = 960
-                    max_w = max(240, min(1600, max_w))
+                    max_w = max(240, min(2560, max_w))
                     thumb = bridge.build_image_thumbnail(fpath, max_edge=max_w)
                     if thumb is not None:
                         self._send_raw_bytes(200, thumb[0], thumb[1], extra_headers=hdrs)
@@ -550,21 +580,46 @@ class _MobileAPIHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, fpath.read_bytes(), mime, extra_headers=extra_headers)
             return
 
-        self.send_response(200)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        if extra_headers:
-            for k, v in extra_headers.items():
-                self.send_header(k, v)
-        self.end_headers()
+        # Only append when the authenticated client has exactly this file prefix.
+        # Older clients and proxies stripping either header receive a complete 200.
+        match = re.fullmatch(r"bytes=([0-9]{1,18})-", self.headers.get("Range", ""))
+        prefix = self.headers.get("X-Prefix-SHA256", "")
         with fpath.open("rb") as fh:
-            while True:
-                chunk = fh.read(STREAM_CHUNK_SIZE)
+            size = fh.seek(0, 2)
+            fh.seek(0)
+            offset = int(match[1]) if match else 0
+            if 0 < offset < size and re.fullmatch(r"[0-9a-f]{64}", prefix):
+                digest = hashlib.sha256()
+                left = offset
+                while left:
+                    chunk = fh.read(min(left, STREAM_CHUNK_SIZE))
+                    if not chunk:
+                        raise ConnectionError("File changed during resume")
+                    digest.update(chunk)
+                    left -= len(chunk)
+                if digest.hexdigest() != prefix:
+                    offset = 0
+                    fh.seek(0)
+            else:
+                offset = 0
+            self.send_response(206 if offset else 200)
+            if offset:
+                self.send_header("Content-Range", f"bytes {offset}-{size - 1}/{size}")
+                self.send_header("X-Prefix-SHA256", prefix)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(size - offset))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
+            self.end_headers()
+            left = size - offset
+            while left:
+                chunk = fh.read(min(left, STREAM_CHUNK_SIZE))
                 if not chunk:
-                    break
+                    raise ConnectionError("File truncated during transfer")
                 self.wfile.write(chunk)
+                left -= len(chunk)
         self.wfile.flush()
 
     def _write_chunk(self, payload: bytes) -> None:
@@ -640,6 +695,7 @@ class MobileRemoteBridge:
         on_retry_message: Callable[[str, str], dict[str, Any]],
         on_create_conversation: Callable[[str, str], dict[str, Any]],
         get_allowed_dirs: Callable[[str], list[str]],
+        on_mark_read: Callable[[str], dict[str, Any]] | None = None,
         on_queue_action: Callable[[str, str, str], dict[str, Any]] | None = None,
         get_external_list: Callable[[str, str, bool], dict[str, Any]] | None = None,
         on_open_external: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
@@ -666,6 +722,7 @@ class MobileRemoteBridge:
         self._on_retry_message = on_retry_message
         self._on_create_conversation = on_create_conversation
         self._get_allowed_dirs = get_allowed_dirs
+        self._on_mark_read = on_mark_read
         self._on_queue_action = on_queue_action
         self._get_external_list = get_external_list
         self._on_open_external = on_open_external
@@ -697,6 +754,7 @@ class MobileRemoteBridge:
         self.stopping = threading.Event()
         self.tunnel = RemoteTunnelBridge()
         self.tts = EdgeTtsEngine(get_proxy_url=get_proxy_url)
+        self.p2p = P2PManager(self)
 
         self._pair_code: str = ""
         self._pair_code_expires: float = 0.0
@@ -830,6 +888,7 @@ class MobileRemoteBridge:
 
     def stop(self) -> None:
         self.stopping.set()
+        self.p2p.stop_all()
         self.tunnel.stop()
         self.tts.close()
         with self._lock:
@@ -1151,6 +1210,7 @@ class MobileRemoteBridge:
                     pass
 
     def notify_device_revoked(self, device_id: str) -> None:
+        self.p2p.close_device(device_id)
         with self._lock:
             cached = self._device_cache.get(device_id)
             if cached is not None:
@@ -1262,6 +1322,11 @@ class MobileRemoteBridge:
 
     def dispatch_stop(self, conv_id: str) -> dict[str, Any]:
         return self._on_stop_conversation(conv_id)
+
+    def dispatch_mark_read(self, conv_id: str) -> dict[str, Any]:
+        if self._on_mark_read is None:
+            return {"ok": True, "conversation_id": conv_id, "unread": 0}
+        return self._on_mark_read(conv_id)
 
     def dispatch_retry(self, conv_id: str, msg_id: str) -> dict[str, Any]:
         return self._on_retry_message(conv_id, msg_id)
@@ -1459,6 +1524,10 @@ class MobileRemoteBridge:
             self._conv_ref_files.setdefault(conv_id, set()).add(resolved_str.lower())
         return {"ok": True, "path": resolved_str, "name": target.name, "size": len(data)}
 
+    def index_read_image(self, conv_id: str, step: dict[str, Any]) -> None:
+        """Register this one successful read before a live phone thumbnail request can arrive."""
+        self._index_message_files(conv_id, [{"timeline": [step]}])
+
     def _index_message_files(self, conv_id: str, messages: list[dict[str, Any]]) -> None:
         """Record normalized file paths explicitly linked in a conversation so AI-generated
         artifacts outside the workspace (e.g. ~/.codex/generated_images, ~/.gemini) are served safely."""
@@ -1466,6 +1535,17 @@ class MobileRemoteBridge:
         for m in messages:
             if not isinstance(m, dict):
                 continue
+            for step in m.get("timeline") or []:
+                if not isinstance(step, dict) or not (raw := read_image_path(step)):
+                    continue
+                p = Path(_clean_file_path_str(raw))
+                if p.is_absolute() and not p.drive.startswith("\\\\"):
+                    try:
+                        resolved = p.resolve()
+                        if resolved.suffix.lower() in IMAGE_EXTS:
+                            found.add(str(resolved).lower())
+                    except (ValueError, OSError, RuntimeError):
+                        continue
             for raw in (m.get("attachments") or []):
                 cleaned = _clean_file_path_str(str(raw or ""))
                 if cleaned and not cleaned.lower().startswith(("http://", "https://")):
@@ -1587,11 +1667,280 @@ class MobileRemoteBridge:
                         return resolved
         return None
 
+    def resolve_host_file(self, raw_path: str) -> Path | None:
+        """Resolve an arbitrary readable host file for authenticated trusted mobile remote browsing."""
+        p_str = _clean_file_path_str(raw_path)
+        if not p_str:
+            return None
+        try:
+            resolved = Path(p_str).resolve()
+        except OSError:
+            return None
+        if not resolved.is_file():
+            return None
+        return resolved
+
+    @staticmethod
+    def _win_known_folder(csidl: int, fallback: Path) -> Path:
+        if sys.platform == "win32":
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                if ctypes.windll.shell32.SHGetFolderPathW(None, csidl, None, 0, buf) == 0 and buf.value:
+                    p = Path(buf.value)
+                    if p.is_dir():
+                        return p
+            except Exception:
+                pass
+        return fallback
+
+    @staticmethod
+    def _win_downloads_folder() -> Path:
+        if sys.platform == "win32":
+            try:
+                import winreg
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                ) as k:
+                    val, _ = winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")
+                    p = Path(os.path.expandvars(str(val)))
+                    if p.is_dir():
+                        return p
+            except Exception:
+                pass
+        return Path.home() / "Downloads"
+
+    @staticmethod
+    def _list_host_drives() -> list[dict[str, Any]]:
+        drives: list[dict[str, Any]] = []
+        if sys.platform == "win32":
+            try:
+                mask = int(ctypes.windll.kernel32.GetLogicalDrives())
+            except Exception:
+                mask = 0
+            for idx in range(26):
+                if not (mask & (1 << idx)):
+                    continue
+                letter = chr(ord("A") + idx)
+                root = f"{letter}:\\"
+                label = ""
+                try:
+                    vol_buf = ctypes.create_unicode_buffer(261)
+                    if ctypes.windll.kernel32.GetVolumeInformationW(
+                        root, vol_buf, 261, None, None, None, None, 0
+                    ):
+                        label = vol_buf.value.strip()
+                except Exception:
+                    pass
+                total_b = 0
+                free_b = 0
+                try:
+                    usage = shutil.disk_usage(root)
+                    total_b = int(usage.total)
+                    free_b = int(usage.free)
+                except OSError:
+                    continue
+                used_pct = round(((total_b - free_b) * 100.0) / total_b, 1) if total_b > 0 else 0.0
+                drives.append({
+                    "letter": f"{letter}:",
+                    "name": f"{label} ({letter}:)" if label else f"本地磁盘 ({letter}:)",
+                    "label": label,
+                    "path": root,
+                    "total_bytes": total_b,
+                    "free_bytes": free_b,
+                    "used_pct": used_pct,
+                })
+        else:
+            root = "/"
+            try:
+                usage = shutil.disk_usage(root)
+                total_b, free_b = int(usage.total), int(usage.free)
+                used_pct = round(((total_b - free_b) * 100.0) / total_b, 1) if total_b > 0 else 0.0
+            except OSError:
+                total_b, free_b, used_pct = 0, 0, 0.0
+            drives.append({
+                "letter": "/",
+                "name": "根目录 (/)",
+                "label": "",
+                "path": root,
+                "total_bytes": total_b,
+                "free_bytes": free_b,
+                "used_pct": used_pct,
+            })
+        return drives
+
+    @staticmethod
+    def _build_breadcrumbs(dir_path: Path) -> list[dict[str, str]]:
+        crumbs: list[dict[str, str]] = [{"label": "主机", "path": ""}]
+        parts = dir_path.parts
+        if not parts:
+            return crumbs
+        cur = Path(parts[0])
+        first_lbl = parts[0].rstrip("\\/") or parts[0]
+        crumbs.append({"label": first_lbl, "path": str(cur)})
+        for part in parts[1:]:
+            cur = cur / part
+            crumbs.append({"label": part, "path": str(cur)})
+        return crumbs
+
+    @staticmethod
+    def _is_hidden_entry(entry: os.DirEntry[str]) -> bool:
+        name = entry.name
+        if name.startswith(".") or name in (
+            "$RECYCLE.BIN",
+            "System Volume Information",
+            "Recovery",
+            "pagefile.sys",
+            "hiberfil.sys",
+            "swapfile.sys",
+            "DumpStack.log.tmp",
+            "desktop.ini",
+            "Thumbs.db",
+        ):
+            return True
+        if sys.platform == "win32":
+            try:
+                st = entry.stat(follow_symlinks=False)
+                attrs = getattr(st, "st_file_attributes", 0)
+                # FILE_ATTRIBUTE_HIDDEN (0x2) | FILE_ATTRIBUTE_SYSTEM (0x4)
+                if attrs & 0x6:
+                    return True
+            except OSError:
+                pass
+        return False
+
+    def list_host_directory(
+        self,
+        raw_path: str = "",
+        *,
+        sort_by: str = "name",
+        query: str = "",
+        show_hidden: bool = False,
+        max_items: int = 500,
+    ) -> dict[str, Any]:
+        """List host quick-access/drives (when path is empty) or entries inside a local directory."""
+        cleaned = _clean_file_path_str(raw_path)
+        if not cleaned:
+            quick: list[dict[str, str]] = []
+            seen_q: set[str] = set()
+
+            def _add_quick(label: str, path_obj: Path, kind: str) -> None:
+                try:
+                    rp = path_obj.resolve()
+                    if not rp.is_dir():
+                        return
+                    key = str(rp).lower()
+                    if key in seen_q:
+                        return
+                    seen_q.add(key)
+                    quick.append({"label": label, "path": str(rp), "kind": kind})
+                except OSError:
+                    pass
+
+            _add_quick("桌面", self._win_known_folder(0x0010, Path.home() / "Desktop"), "desktop")
+            _add_quick("下载", self._win_downloads_folder(), "downloads")
+            _add_quick("文档", self._win_known_folder(0x0005, Path.home() / "Documents"), "documents")
+            _add_quick("用户目录", Path.home(), "home")
+            for root in self._get_cached_allowed_roots(""):
+                _add_quick(root.name or str(root), root, "project")
+                if len(quick) >= 10:
+                    break
+
+            return {
+                "ok": True,
+                "is_root": True,
+                "pc_name": self.pc_name,
+                "path": "",
+                "parent": "",
+                "breadcrumbs": [{"label": "主机", "path": ""}],
+                "quick": quick,
+                "drives": self._list_host_drives(),
+                "items": [],
+            }
+
+        # Normalize bare drive letter like "E:" -> "E:\\"
+        if sys.platform == "win32" and re.fullmatch(r"[A-Za-z]:", cleaned):
+            cleaned = cleaned + "\\"
+
+        try:
+            target = Path(cleaned).resolve()
+        except OSError as exc:
+            return {"ok": False, "code": 400, "error": f"无效路径：{exc}"}
+        if not target.exists():
+            return {"ok": False, "code": 404, "error": "目录不存在"}
+        if not target.is_dir():
+            return {"ok": False, "code": 400, "error": "目标不是文件夹"}
+
+        kw = (query or "").strip().lower()
+        entries: list[dict[str, Any]] = []
+        try:
+            with os.scandir(target) as it:
+                for entry in it:
+                    try:
+                        if not show_hidden and self._is_hidden_entry(entry):
+                            continue
+                        name = entry.name
+                        if kw and kw not in name.lower():
+                            continue
+                        is_dir = entry.is_dir(follow_symlinks=True)
+                        st = entry.stat(follow_symlinks=True)
+                        mtime_val = float(st.st_mtime or 0.0)
+                        ts_str = datetime.fromtimestamp(mtime_val).strftime("%Y-%m-%d %H:%M:%S") if mtime_val > 0 else ""
+                        ext = "" if is_dir else Path(name).suffix.lower()
+                        entries.append({
+                            "name": name,
+                            "path": str(Path(entry.path)),
+                            "is_dir": is_dir,
+                            "size": 0 if is_dir else int(st.st_size or 0),
+                            "mtime": mtime_val,
+                            "time_str": ts_str,
+                            "time_short": short_time(ts_str),
+                            "ext": ext,
+                            "is_image": (not is_dir) and (ext in IMAGE_EXTS),
+                        })
+                    except OSError:
+                        continue
+        except PermissionError:
+            return {"ok": False, "code": 403, "error": "没有权限访问该文件夹"}
+        except OSError as exc:
+            return {"ok": False, "code": 400, "error": f"读取目录失败：{exc}"}
+
+        mode = (sort_by or "name").strip().lower()
+        if mode == "mtime":
+            entries.sort(key=lambda x: (0 if x["is_dir"] else 1, -x["mtime"], x["name"].lower()))
+        elif mode == "size":
+            entries.sort(key=lambda x: (0 if x["is_dir"] else 1, -x["size"], x["name"].lower()))
+        else:
+            entries.sort(key=lambda x: (0 if x["is_dir"] else 1, x["name"].lower()))
+
+        total_count = len(entries)
+        truncated = total_count > max_items
+        if truncated:
+            entries = entries[:max_items]
+        for row in entries:
+            row.pop("mtime", None)
+
+        parent_str = ""
+        if target.parent != target:
+            parent_str = str(target.parent)
+
+        return {
+            "ok": True,
+            "is_root": False,
+            "pc_name": self.pc_name,
+            "path": str(target),
+            "parent": parent_str,
+            "breadcrumbs": self._build_breadcrumbs(target),
+            "total_count": total_count,
+            "truncated": truncated,
+            "items": entries,
+        }
+
     def build_image_thumbnail(self, fpath: Path, max_edge: int = 960) -> tuple[bytes, str] | None:
         """Build a crisp, lightweight WebP/JPEG preview thumbnail (with RAM LRU) for fast mobile WAN loading."""
         if Image is None or ImageOps is None:
             return None
-        if fpath.suffix.lower() not in THUMB_IMAGE_EXTS:
+        if fpath.suffix.lower() not in IMAGE_EXTS:
             return None
         try:
             st = fpath.stat()

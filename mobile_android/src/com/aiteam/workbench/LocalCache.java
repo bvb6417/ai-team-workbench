@@ -213,6 +213,46 @@ public final class LocalCache {
         }
     }
 
+    public File createTempImageFile() {
+        ensureDirs();
+        return new File(imgDir, "p2p_dl_" + System.nanoTime() + "_" + Thread.currentThread().getId() + ".tmp");
+    }
+
+    public String commitImageTempFile(String convId, String remotePath, boolean isThumb, String mime, File tmpFile) {
+        if (tmpFile == null || !tmpFile.isFile() || tmpFile.length() <= 0) {
+            if (tmpFile != null) { try { tmpFile.delete(); } catch (Exception ignored) {} }
+            return "";
+        }
+        ensureDirs();
+        String key = normalizeImageKey(convId, remotePath, isThumb);
+        String ext = extFromMimeOrPath(mime, remotePath);
+        for (String oldExt : IMG_EXTS) {
+            if (!oldExt.equals(ext)) {
+                File old = new File(imgDir, key + "." + oldExt);
+                if (old.exists()) old.delete();
+            }
+        }
+        File target = new File(imgDir, key + "." + ext);
+        try {
+            if (target.exists()) target.delete();
+            if (!tmpFile.renameTo(target)) {
+                try (FileInputStream in = new FileInputStream(tmpFile);
+                     FileOutputStream out = new FileOutputStream(target)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                    out.flush();
+                }
+                tmpFile.delete();
+            }
+            evictIfNeeded(imgDir, MAX_IMG_CACHE_BYTES);
+            return IMG_URL_PREFIX + target.getName();
+        } catch (Exception ignored) {
+            try { tmpFile.delete(); } catch (Exception ignored2) {}
+            return "";
+        }
+    }
+
     public void deleteCachedImage(String convId, String remotePath) {
         ensureDirs();
         for (boolean isThumb : new boolean[]{false, true}) {

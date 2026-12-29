@@ -58,7 +58,13 @@ public final class MainActivity extends Activity {
     private ApiClient apiClient;
     private LocalCache localCache;
     private VoiceSpeaker voiceSpeaker;
+    private ReplyNotifier replyNotifier;
+    private volatile String pendingOpenConvId = "";
+    private volatile boolean keptAliveSilently = false;
+    private volatile long backgroundedAtMs = 0L;
     private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final ExecutorService downloadPool = Executors.newSingleThreadExecutor();
+    private final java.util.Set<String> pendingDownloads = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final ExecutorService imgPool = Executors.newFixedThreadPool(3);
     private volatile String pendingUploadConvId = "";
     private final ConcurrentHashMap<String, ApiClient.UploadHandle> activeUploads = new ConcurrentHashMap<>();
@@ -80,6 +86,9 @@ public final class MainActivity extends Activity {
             if (voiceSpeaker != null) {
                 voiceSpeaker.onSseEvent(eventType, jsonData);
             }
+            if (replyNotifier != null) {
+                replyNotifier.onSseEvent(eventType, jsonData);
+            }
             emitJs("__onStreamEvent", eventType, jsonData);
         }
     };
@@ -92,8 +101,10 @@ public final class MainActivity extends Activity {
         identity = new DeviceIdentity(this);
         apiClient = new ApiClient(this, identity);
         localCache = new LocalCache(this);
+        replyNotifier = new ReplyNotifier(this);
         voiceSpeaker = new VoiceSpeaker(this, apiClient, stateJson -> emitJs("__onVoiceState", stateJson.toString()));
         voiceSpeaker.ensureServiceIfEnabled();
+        captureLaunchIntent(getIntent(), false);
 
         webView = new WebView(this);
         WebSettings ws = webView.getSettings();
@@ -175,14 +186,48 @@ public final class MainActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        captureLaunchIntent(intent, true);
+    }
+
+    private void captureLaunchIntent(Intent intent, boolean dispatchNow) {
+        if (intent == null) return;
+        String cid = intent.getStringExtra(ReplyNotifier.EXTRA_CONV_ID);
+        if (cid != null && !cid.trim().isEmpty()) {
+            cid = cid.trim();
+            pendingOpenConvId = cid;
+            if (replyNotifier != null) {
+                replyNotifier.cancelForConversation(cid);
+            }
+            if (dispatchNow) {
+                emitJs("__onOpenConvFromNotification", cid);
+            }
+        }
+    }
+
+    @Override
     protected void onStop() {
         hasPaused = true;
-        boolean keepAlive = voiceSpeaker != null && voiceSpeaker.isVoiceModeEnabled()
+        backgroundedAtMs = System.currentTimeMillis();
+        if (replyNotifier != null) {
+            replyNotifier.setForeground(false);
+        }
+        boolean voiceKeepAlive = voiceSpeaker != null && voiceSpeaker.isVoiceModeEnabled()
                 && apiClient != null && apiClient.isPaired();
-        if (keepAlive) {
+        boolean silentNotifyWatch = !voiceKeepAlive
+                && replyNotifier != null && replyNotifier.isEnabled()
+                && apiClient != null && apiClient.isPaired();
+        if (voiceKeepAlive) {
+            keptAliveSilently = false;
             // Keep SSE & native VoiceSpeaker alive while locked / backgrounded
             voiceSpeaker.ensureServiceIfEnabled();
+        } else if (silentNotifyWatch) {
+            // Keep SSE silently without any persistent notification bar; notify ONLY when a task finishes!
+            keptAliveSilently = true;
         } else if (apiClient != null && apiClient.isPaired()) {
+            keptAliveSilently = false;
             apiClient.onBackgrounded();
         }
         super.onStop();
@@ -191,13 +236,28 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (replyNotifier != null) {
+            replyNotifier.setForeground(true);
+            if (apiClient != null && apiClient.isPaired()
+                    && replyNotifier.isEnabled()
+                    && !replyNotifier.hasPermission()
+                    && !replyNotifier.hasPromptedPermission()) {
+                replyNotifier.markPermissionPrompted();
+                requestNotificationPermissionIfNeeded();
+            }
+        }
         if (hasPaused) {
             hasPaused = false;
+            boolean wasSilent = keptAliveSilently;
+            keptAliveSilently = false;
+            long awayMs = backgroundedAtMs > 0L ? (System.currentTimeMillis() - backgroundedAtMs) : 0L;
             if (apiClient != null && apiClient.isPaired()) {
                 if (voiceSpeaker != null && voiceSpeaker.isVoiceModeEnabled()) {
                     apiClient.ensureSseAlive();
                     voiceSpeaker.ensureServiceIfEnabled();
                     emitJs("__onVoiceState", voiceSpeaker.getStateJson().toString());
+                } else if (wasSilent && awayMs < 25000L) {
+                    apiClient.ensureSseAlive();
                 } else {
                     apiClient.wakeUpNow();
                 }
@@ -221,6 +281,7 @@ public final class MainActivity extends Activity {
         apiClient.stopSse();
         pool.shutdownNow();
         imgPool.shutdownNow();
+        downloadPool.shutdownNow();
         if (webView != null) {
             webView.destroy();
         }
@@ -235,6 +296,14 @@ public final class MainActivity extends Activity {
                 }
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NOTIF_PERM && replyNotifier != null) {
+            emitJs("__onNotifyState", replyNotifier.getConfigJson().toString());
         }
     }
 
@@ -461,6 +530,7 @@ public final class MainActivity extends Activity {
                     String rStr = route == null ? "" : route;
                     allowPostRetry = (bodyJson != null && bodyJson.contains("\"client_msg_id\""))
                             || rStr.endsWith("/stop")
+                            || rStr.endsWith("/read")
                             || rStr.contains("/queue/")
                             || rStr.equals("api/external/open")
                             || rStr.startsWith("api/employees/")
@@ -483,6 +553,7 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface
         public void connectStream() {
+            apiClient.resetP2pCooldown();
             apiClient.startSse(sseListener);
         }
 
@@ -607,7 +678,10 @@ public final class MainActivity extends Activity {
         @JavascriptInterface
         public void fetchAuthImageFull(String reqId, String remotePath, String convId, boolean forceRefresh) {
             imgPool.execute(() -> {
-                ApiClient.ImageFetchResult res = apiClient.fetchImageToCacheEx(localCache, remotePath, convId, false, forceRefresh);
+                ApiClient.ImageFetchResult res = apiClient.fetchImageToCacheEx(
+                        localCache, remotePath, convId, false, forceRefresh,
+                        (done, total, bps) -> emitJs("__onImageProgress", reqId, done, total, bps, apiClient.isP2pActive())
+                );
                 emitJs("__onImageFetched", reqId, res.url, res.code, res.error);
             });
         }
@@ -631,11 +705,21 @@ public final class MainActivity extends Activity {
             cleanName = cleanName.replace(">", "").replace("<", "").trim();
             final String dispName = cleanName.isEmpty() ? "文件" : cleanName;
 
-            pool.execute(() -> {
+            String key = convId + "\n" + remotePath;
+            if (!pendingDownloads.add(key)) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "该文件正在下载或排队", Toast.LENGTH_SHORT).show());
+                return;
+            }
+            downloadPool.execute(() -> {
+                final java.util.concurrent.atomic.AtomicBoolean finished = new java.util.concurrent.atomic.AtomicBoolean();
                 emitJs("__onDownloadProgress", dispName, 0, -1, "start");
                 try {
-                    ApiClient.DownloadResult res = apiClient.downloadFile(remotePath, convId, toGallery, (done, total) ->
-                            emitJs("__onDownloadProgress", dispName, done, total, "progress"), localCache);
+                    ApiClient.DownloadResult res = apiClient.downloadFile(remotePath, convId, toGallery, (done, total, route) -> {
+                        synchronized (finished) {
+                            if (!finished.get()) emitJs("__onDownloadProgress", dispName, done, total, "progress", route);
+                        }
+                    }, localCache);
+                    synchronized (finished) { finished.set(true); }
                     emitJs("__onDownloadProgress", res.fileName, res.bytes, res.bytes, "done");
                     runOnUiThread(() -> {
                         if ("open".equals(act) && res.contentUri != null && "content".equals(res.contentUri.getScheme())) {
@@ -662,8 +746,11 @@ public final class MainActivity extends Activity {
                         Toast.makeText(MainActivity.this, "已保存到 " + res.displayPath, Toast.LENGTH_LONG).show();
                     });
                 } catch (Exception e) {
+                    synchronized (finished) { finished.set(true); }
                     emitJs("__onDownloadProgress", dispName, 0, 0, "error");
                     runOnUiThread(() -> Toast.makeText(MainActivity.this, "下载失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+                } finally {
+                    pendingDownloads.remove(key);
                 }
             });
         }
@@ -758,9 +845,58 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void setUiContext(String viewName, String convId) {
+            if (replyNotifier != null) {
+                replyNotifier.setUiContext(viewName, convId);
+            }
+        }
+
+        @JavascriptInterface
+        public String consumePendingOpenConvId() {
+            String cid = pendingOpenConvId;
+            pendingOpenConvId = "";
+            return cid == null ? "" : cid;
+        }
+
+        @JavascriptInterface
+        public void cancelConvNotification(String convId) {
+            if (replyNotifier != null) {
+                replyNotifier.cancelForConversation(convId);
+            }
+        }
+
+        @JavascriptInterface
+        public void syncRunningConversations(int count, String summary) {
+            // Kept as no-op bridge compatibility (no persistent background notification bar)
+        }
+
+        @JavascriptInterface
+        public String getNotifyConfig() {
+            return replyNotifier != null ? replyNotifier.getConfigJson().toString() : "{}";
+        }
+
+        @JavascriptInterface
+        public void setNotifyConfig(boolean enabled, boolean bgWatch) {
+            if (enabled) {
+                runOnUiThread(() -> requestNotificationPermissionIfNeeded());
+            }
+            if (replyNotifier != null) {
+                replyNotifier.setConfig(enabled);
+            }
+        }
+
+        @JavascriptInterface
+        public void requestNotificationPermission() {
+            runOnUiThread(() -> requestNotificationPermissionIfNeeded());
+        }
+
+        @JavascriptInterface
         public void unpairHost() {
             if (voiceSpeaker != null) {
                 voiceSpeaker.setConfig(false, "", "", "");
+            }
+            if (replyNotifier != null) {
+                replyNotifier.cancelAll();
             }
             apiClient.clearHost();
             if (localCache != null) {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
@@ -829,14 +830,6 @@ class WorkspaceStore:
         )
         self.conn.commit()
 
-    def reset_conversation_sessions(self, conv_id: str) -> None:
-        conv = self.get_conversation(conv_id)
-        if conv is not None:
-            conv.sessions.clear()
-            conv.session_cursors.clear()
-        self.conn.execute("DELETE FROM conversation_sessions WHERE conversation_id=?", (conv_id,))
-        self.conn.commit()
-
     def delete_conversation(self, conv_id: str) -> None:
         self._messages_cache.pop(conv_id, None)
         self.conn.execute("DELETE FROM conversations WHERE id=?", (conv_id,))
@@ -905,6 +898,57 @@ class WorkspaceStore:
         self._messages_cache[conv_id] = items
         return items
 
+    def get_message_seq(self, msg_id: str) -> int:
+        if not msg_id:
+            return 0
+        r = self.conn.execute("SELECT seq FROM messages WHERE id=? LIMIT 1", (msg_id,)).fetchone()
+        return int(r["seq"]) if r else 0
+
+    def get_conversation_mobile_summary(self, conv_id: str) -> dict[str, Any]:
+        """Fast summary of latest message + recent completed agent seqs for mobile home list & unread badges."""
+        last_r = self.conn.execute(
+            "SELECT seq, id, sender_type, sender_id, sender_name, content, timestamp, status "
+            "FROM messages WHERE conversation_id=? ORDER BY seq DESC LIMIT 1",
+            (conv_id,),
+        ).fetchone()
+        done_rows = self.conn.execute(
+            "SELECT seq, id, timestamp FROM messages "
+            "WHERE conversation_id=? AND sender_type='agent' AND status IN ('done','error') "
+            "AND content NOT IN ('（已在处理中途接收实时插话）','（无回复内容）','（已停止生成）','No response requested.') "
+            "ORDER BY seq DESC LIMIT 50",
+            (conv_id,),
+        ).fetchall()
+        done_seqs = [int(r["seq"]) for r in reversed(done_rows)]
+        last_done_seq = done_seqs[-1] if done_seqs else 0
+        last_done_id = str(done_rows[0]["id"]) if done_rows else ""
+        if not last_r:
+            return {
+                "preview": "",
+                "last_ts": "",
+                "last_seq": 0,
+                "last_sender_type": "",
+                "last_sender_id": "",
+                "last_sender_name": "",
+                "last_done_agent_seq": last_done_seq,
+                "last_done_agent_id": last_done_id,
+                "done_agent_seqs": done_seqs,
+            }
+        clean_body = _clean_preview_text(str(last_r["content"] or ""))
+        if not clean_body:
+            clean_body = "…" if str(last_r["status"] or "") == "streaming" else "[附件]"
+        prefix = "" if last_r["sender_type"] == "system" else f"{last_r['sender_name']}: "
+        return {
+            "preview": (prefix + clean_body)[:160],
+            "last_ts": str(last_r["timestamp"] or ""),
+            "last_seq": int(last_r["seq"]),
+            "last_sender_type": str(last_r["sender_type"] or ""),
+            "last_sender_id": str(last_r["sender_id"] or ""),
+            "last_sender_name": str(last_r["sender_name"] or ""),
+            "last_done_agent_seq": last_done_seq,
+            "last_done_agent_id": last_done_id,
+            "done_agent_seqs": done_seqs,
+        }
+
     def get_last_message_preview(self, conv_id: str) -> tuple[str, str]:
         """Fast lookup of (preview_text, timestamp) for sidebar list without loading all messages."""
         if conv_id in self._messages_cache:
@@ -952,17 +996,24 @@ class WorkspaceStore:
         )
         self.conn.commit()
 
-    def clear_conversation_messages(self, conv_id: str) -> None:
-        self.conn.execute("DELETE FROM messages WHERE conversation_id=?", (conv_id,))
-        self.conn.execute("DELETE FROM conversation_sessions WHERE conversation_id=?", (conv_id,))
-        self.conn.commit()
-        self._messages_cache[conv_id] = []
-        conv = self.get_conversation(conv_id)
-        if conv is not None:
-            conv.sessions.clear()
-            conv.session_cursors.clear()
-            conv.last_employee_id = ""
-            self.update_conversation(conv)
+
+def _clean_preview_text(raw: str) -> str:
+    """Turn raw Markdown / dual-track voice text into a crisp single-line notification/list preview."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    m_full = re.search(r"(?m)^\s*(?:\*\*)?[\[【]\s*完整回复\s*[\]】](?:\*\*)?\s*[:：]?\s*", s)
+    if m_full:
+        after = s[m_full.end():].strip()
+        if after:
+            s = after
+    else:
+        s = re.sub(r"^\s*(?:\*\*)?[\[【]\s*语音播报\s*[\]】](?:\*\*)?\s*[:：]?\s*", "", s)
+    s = re.sub(r"```[\s\S]*?```", " [代码] ", s)
+    s = re.sub(r"!?\[([^\]]+)\]\([^)]+\)", r"\1", s)
+    s = re.sub(r"[#*_~>`]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
 
 
 def _invert_ts(ts: str) -> str:

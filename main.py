@@ -21,22 +21,31 @@ def main() -> None:
         except Exception:
             pass
 
-    enable_dpi_awareness()
-    root = tk.Tk()
-    root.withdraw()
+    from app.tray_icon import SingleInstanceGuard
 
-    from app.ui_main import AITeamChatApp
+    instance_guard = SingleInstanceGuard()
+    if not instance_guard.acquire():
+        return
 
-    app = AITeamChatApp(root)
+    try:
+        enable_dpi_awareness()
+        root = tk.Tk()
+        root.withdraw()
 
-    def _settle_chrome() -> None:
-        chrome = getattr(app, "chrome", None)
-        if chrome is not None:
-            chrome.attach()
-            chrome.refresh_cache()
+        from app.ui_main import AITeamChatApp
 
-    reveal_window(root, _settle_chrome)
-    root.mainloop()
+        app = AITeamChatApp(root, instance_guard=instance_guard)
+
+        def _settle_chrome() -> None:
+            chrome = getattr(app, "chrome", None)
+            if chrome is not None:
+                chrome.attach()
+                chrome.refresh_cache()
+
+        reveal_window(root, _settle_chrome)
+        root.mainloop()
+    finally:
+        instance_guard.release()
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 import uuid
 
-from .models import DEEPSEEK_MODELS, ENGINE_META, AppSettings, Employee, EngineConfig
+from .models import DEEPSEEK_MODELS, ENGINE_META, READ_TOOLS, AppSettings, Employee, EngineConfig
 
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -175,6 +175,11 @@ def format_tool_step(tool_name: str, tool_input: object = None, fallback_title: 
     """Format an engine tool invocation into a clean `(compact_title, expandable_detail)` pair."""
     name = (tool_name or "tool").strip()
     low = name.lower()
+    if low in READ_TOOLS and isinstance(tool_input, str) and tool_input.lstrip().startswith("{"):
+        try:
+            tool_input = json.loads(tool_input)
+        except ValueError:
+            pass
     inp = tool_input if isinstance(tool_input, dict) else {}
 
     def _first_str(*keys: str) -> str:
@@ -187,7 +192,7 @@ def format_tool_step(tool_name: str, tool_input: object = None, fallback_title: 
     cmd = _first_str("command", "CommandLine", "cmd", "script")
     fpath = _first_str(
         "file_path", "filePath", "Path", "TargetFile", "AbsolutePath",
-        "path", "DirectoryPath", "SearchPath", "notebook_path", "target_file",
+        "path", "image_path", "imagePath", "DirectoryPath", "SearchPath", "notebook_path", "target_file",
     )
     pattern = _first_str("pattern", "Pattern", "glob", "regex")
     query = _first_str("query", "Query", "search_query", "q")
@@ -213,7 +218,7 @@ def format_tool_step(tool_name: str, tool_input: object = None, fallback_title: 
                 return str(raw_obj)[:2000]
         return ""
 
-    if low in ("read", "read_file", "view_file", "view_file_outline", "view_code_item", "notebookread"):
+    if low in READ_TOOLS or low in ("view_file_outline", "view_code_item", "notebookread"):
         target = _short_path(fpath) if fpath else (desc or name)
         detail_lines = [fpath] if fpath else []
         off = inp.get("offset") or inp.get("StartLine")
@@ -287,6 +292,17 @@ def format_tool_step(tool_name: str, tool_input: object = None, fallback_title: 
         one = tool_input.strip().splitlines()[0]
         return f"{name}  {one[:60]}", tool_input.strip()[:2000]
     return name, _compact_detail(tool_input)
+
+
+def _codex_image_event(item: dict[str, Any], iid: str, started: bool) -> dict[str, Any]:
+    title, path = format_tool_step("view_image", item)
+    if not path and not started:
+        title = ""  # Some completion notifications only provide the ID.
+    failed = item.get("error") or item.get("status") in ("failed", "declined", "error")
+    return {
+        "op": "tool_start" if started else "tool_update", "id": iid, "name": "view_image",
+        "title": title, "detail": path, "status": "running" if started else ("error" if failed else "done"),
+    }
 
 
 def apply_timeline_event(timeline: list[dict[str, Any]], ev: dict[str, Any]) -> bool:
@@ -376,7 +392,7 @@ def apply_timeline_event(timeline: list[dict[str, Any]], ev: dict[str, Any]) -> 
                 if seg.get("kind") == "tool" and seg.get("id") == tid:
                     target = seg
                     break
-        if target is None:
+        if target is None and not ev.get("name"):
             for seg in reversed(timeline):
                 if seg.get("kind") == "tool" and seg.get("status") == "running":
                     target = seg
@@ -1042,10 +1058,8 @@ def _candidate_paths(engine: str) -> list[Path]:
         ])
     elif engine == "deepseek":
         for root_dir in (
-            Path(r"D:\DeepSeek Harness"),
             local / "Programs" / "DeepSeek Harness",
             Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "DeepSeek Harness",
-            Path(r"E:\DeepSeek Harness"),
         ):
             candidates.append(root_dir / "resources" / "runtime" / "cli" / "bin" / "dsh.cmd")
             candidates.append(root_dir / "DeepSeek Harness.exe")
@@ -2315,8 +2329,34 @@ def _run_deepseek(
 
 
 _ANSI_STRIP_RE = re.compile(
-    r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[@-Z\\-_]"
+    r"\x1b\[[0-9:;<=>?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P_^X][^\x1b]*\x1b\\|\x1b[()][A-Z0-9]|\x1b[@-Z\\-_]"
 )
+_CLAUDE_PROMPT_LINE_RE = re.compile(r"^[$❯>](?:\s+(?:Try \".*|Type a message.*))?$")
+
+
+def _claude_pty_prompt_ready(joined_now: str) -> bool:
+    """Return True only when Claude Code's interactive input prompt is genuinely mounted and ready."""
+    if not joined_now:
+        return False
+    tail_now = joined_now[-900:]
+    if (
+        "Enter y/n" in tail_now
+        or "Accessing workspace" in tail_now
+        or "Yes, I trust this folder" in tail_now
+    ):
+        return False
+    lines = [ln.strip() for ln in tail_now.replace("\r", "\n").splitlines() if ln.strip()]
+    if not lines:
+        return False
+    for ln in lines[-3:]:
+        if _CLAUDE_PROMPT_LINE_RE.match(ln):
+            return True
+        if 'Try "' in ln or "Type a message" in ln:
+            return True
+    tail_joined = "\n".join(lines[-4:])
+    if "? for shortcuts" in tail_joined and ("❯" in tail_now or "Claude Code" in joined_now):
+        return True
+    return False
 
 
 def _normalize_ask_user_questions(raw_questions: object) -> list[dict[str, Any]]:
@@ -2411,6 +2451,155 @@ def _build_claude_approval_req(
     )
 
 
+_CLAUDE_DEBUG_FILE_SUPPORT: dict[str, bool] = {}
+
+
+def _claude_supports_debug_file(exe: str) -> bool:
+    """Return True if the resolved `claude` CLI accepts `--debug-file` (cached per executable)."""
+    key = os.path.normcase(exe or "")
+    cached = _CLAUDE_DEBUG_FILE_SUPPORT.get(key)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        res = subprocess.run(
+            _wrap_command(exe, ["--help"]),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        ok = "--debug-file" in (res.stdout or "")
+    except Exception:
+        ok = False
+    _CLAUDE_DEBUG_FILE_SUPPORT[key] = ok
+    return ok
+
+
+def _format_claude_api_error(raw: str) -> str:
+    """Extract a concise human-readable error message from Claude debug/hook/JSONL error text."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    # Unwrap outer JSON-quoted error string (e.g. "\"Error: 502 {\\\"error\\\":...}\\n at ...\"")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            unwrapped = json.loads(s)
+            if isinstance(unwrapped, str):
+                s = unwrapped.strip()
+        except Exception:
+            pass
+    # Drop JS/Bun stack trace frames before parsing embedded JSON
+    s = re.split(r"\r?\n\s*at\s+", s, maxsplit=1)[0].strip()
+    j_idx = s.find("{")
+    if j_idx >= 0:
+        try:
+            obj = json.loads(s[j_idx:])
+            if isinstance(obj, dict):
+                err_obj = obj.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    s = str(err_obj["message"]).strip()
+                elif obj.get("message"):
+                    s = str(obj["message"]).strip()
+        except Exception:
+            pass
+    s = re.sub(r"^(?:\[engine\]\s*turn ended in error:\s*)+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^(?:(?:API\s+)?Error:\s*)+", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*·\s*Retrying in \d+s.*$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\.\s*This is a server-side issue,.*$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:240]
+
+
+class _DirectWinPty:
+    """Thin wrapper over `winpty.PTY` avoiding `PtyProcess._read_in_thread` blocking deadlock.
+
+    `pywinpty.PtyProcess` spawns a daemon thread blocked in `pty.read(blocking=True)` that retains a
+    strong reference to `PTY`, preventing Rust's `Drop` (`ClosePseudoConsole`) from running on exit
+    and leaking headless `conhost.exe` processes after every Claude interactive turn.
+    """
+
+    def __init__(self, pty_obj: Any) -> None:
+        self._pty: Any = pty_obj
+        self.pid: int = int(getattr(pty_obj, "pid", 0) or 0)
+
+    @classmethod
+    def spawn(
+        cls,
+        argv: list[str],
+        *,
+        cwd: str,
+        env: dict[str, str],
+        dimensions: tuple[int, int] = (40, 140),
+    ) -> "_DirectWinPty":
+        import winpty  # type: ignore
+
+        command = argv[0]
+        resolved = shutil.which(command, path=env.get("PATH", os.defpath)) or command
+        rows, cols = dimensions
+        pty_obj = winpty.PTY(cols, rows)
+        env_str = "\0".join(f"{k}={v}" for k, v in env.items()) + "\0"
+        if len(argv) > 1:
+            cmdline = " " + subprocess.list2cmdline(argv[1:])
+            pty_obj.spawn(resolved, cwd=cwd, env=env_str, cmdline=cmdline)
+        else:
+            pty_obj.spawn(resolved, cwd=cwd, env=env_str)
+        return cls(pty_obj)
+
+    def isalive(self) -> bool:
+        p = self._pty
+        if p is None:
+            return False
+        try:
+            return bool(p.isalive())
+        except Exception:
+            return False
+
+    def read_nonblocking(self, size: int = 4096) -> str:
+        p = self._pty
+        if p is None:
+            raise EOFError("PTY closed")
+        data = p.read(size, blocking=False)
+        return data or ""
+
+    def write(self, text: str) -> int:
+        p = self._pty
+        if p is None or not self.isalive():
+            raise EOFError("PTY closed")
+        return int(p.write(text))
+
+    def terminate(self, force: bool = False) -> None:
+        if not self.isalive():
+            return
+        try:
+            self.write("\x03")
+        except Exception:
+            pass
+        time.sleep(0.08)
+        if force and self.isalive() and self.pid > 0:
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(self.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW,
+                    timeout=4,
+                    check=False,
+                )
+            except Exception:
+                try:
+                    os.kill(self.pid, 15)
+                except OSError:
+                    pass
+
+    def close(self, force: bool = False) -> None:
+        if self.isalive():
+            self.terminate(force=force)
+        self._pty = None
+
+
 def _run_claude_interactive(
     exe: str,
     employee: Employee,
@@ -2436,8 +2625,6 @@ def _run_claude_interactive(
     Interactive mode uses Claude Code's native `cli` entrypoint (higher quota allowance than `-p`)
     while delivering real-time chronological thinking/tool/text output and interactive approval/question modals.
     """
-    import winpty  # type: ignore
-
     work_path = _validate_workdir(cwd)
     perm = (employee.permission_mode or cfg.permission_mode or "default").strip()
     model = (employee.model or cfg.default_model).strip()
@@ -2460,12 +2647,23 @@ def _run_claude_interactive(
     last_stop_message = [""]
     transcript_path_ref: list[Path | None] = [_find_claude_transcript(work_path, active_sid)]
     steer_sent_count = [0]
-    steer_submit_count = [0]
+    steer_consumed_count = [0]
     steer_queue_depth = [0]
     steer_last_sent_at = [0.0]
-    post_steer_activity = [False]
-    steer_absorbed = [False]
+    post_steer_api_started = [False]
+    post_steer_reply_seen = [False]
     saw_initial_prompt_submit = [False]
+    saw_initial_turn_activity = [False]
+    emitted_submit_notice = [False]
+    submit_failed = [False]
+    submit_error = [""]
+    last_api_req_digest = [""]
+    api_retry_count = [0]
+    last_api_error = [""]
+    seen_error_keys: set[str] = set()
+    turn_failed = [False]
+    debug_log_file = ""
+    debug_log_offset = [0]
     stop_hook_at = [0.0]
     stop_grace_timer: list[threading.Timer | None] = [None]
     hook_token = uuid.uuid4().hex
@@ -2506,15 +2704,118 @@ def _run_claude_interactive(
             tm.start()
 
     # When resuming an existing session, start tailing strictly after historical JSONL bytes
+    resume_file_size = 0
     if resuming and transcript_path_ref[0] is not None:
         try:
             tail_offset[0] = transcript_path_ref[0].stat().st_size
+            resume_file_size = tail_offset[0]
         except OSError:
             tail_offset[0] = 0
+            resume_file_size = 0
 
     def _emit_tl(ev_obj: dict[str, Any]) -> None:
         if on_timeline is not None:
             on_timeline(ev_obj)
+
+    def _notify_prompt_submitted() -> None:
+        should_emit = False
+        with state_lock:
+            if not emitted_submit_notice[0]:
+                emitted_submit_notice[0] = True
+                should_emit = True
+        if should_emit:
+            on_tool("已提交指令，等待 Claude 思考与响应…")
+
+    def _has_initial_submission() -> bool:
+        with state_lock:
+            return (
+                saw_initial_prompt_submit[0]
+                or saw_initial_turn_activity[0]
+                or turn_ended[0]
+                or bool(collected)
+                or bool(active_tools)
+                or had_tool[0]
+                or bool(last_api_error[0])
+            )
+
+    def _record_api_error(raw_err: str, *, emit_notice: bool = True, prefix: str = "⚠ Claude 接口异常") -> str:
+        err_txt = _format_claude_api_error(raw_err)
+        if not err_txt:
+            return ""
+        norm_key = re.sub(r"^(?:\d{3}\s+)?", "", err_txt).lower()[:72]
+        should_emit = False
+        with state_lock:
+            cur_key = re.sub(r"^(?:\d{3}\s+)?", "", last_api_error[0]).lower()[:72] if last_api_error[0] else ""
+            if not last_api_error[0] or norm_key != cur_key or len(err_txt) > len(last_api_error[0]):
+                last_api_error[0] = err_txt
+            if emit_notice and norm_key not in seen_error_keys:
+                seen_error_keys.add(norm_key)
+                should_emit = True
+        if should_emit:
+            on_tool(f"{prefix}：{err_txt[:180]}")
+        return err_txt
+
+    def _drain_debug_log() -> None:
+        if not debug_log_file:
+            return
+        dp = Path(debug_log_file)
+        if not dp.is_file():
+            return
+        try:
+            sz = dp.stat().st_size
+            if sz <= debug_log_offset[0]:
+                return
+            with dp.open("rb") as fh:
+                fh.seek(debug_log_offset[0])
+                raw_chunk = fh.read()
+        except OSError:
+            return
+        if not raw_chunk:
+            return
+        nl_idx = raw_chunk.rfind(b"\n")
+        if nl_idx < 0:
+            return
+        debug_log_offset[0] += nl_idx + 1
+        for ln in raw_chunk[: nl_idx + 1].decode("utf-8", errors="replace").splitlines():
+            if "[ERROR]" not in ln:
+                continue
+            body = ln.split("[ERROR]", 1)[1].strip()
+            if not body:
+                continue
+            # Ignore benign startup CA cert / missing-dir / background changelog & telemetry diagnostics
+            if (
+                body.startswith("CA certs:")
+                or body.startswith("Failed to stat directory")
+                or "Failed to fetch changelog" in body
+                or "telemetry" in body.lower()
+                or "growthbook" in body.lower()
+            ):
+                continue
+            if any(
+                tok in body
+                for tok in (
+                    "Error streaming",
+                    "API Error",
+                    "turn ended in error",
+                    "api_error",
+                    "ECONNREFUSED",
+                    "ETIMEDOUT",
+                    "ENOTFOUND",
+                    "ECONNRESET",
+                    "overloaded",
+                    "rate_limit",
+                    "authentication_error",
+                    "permission_error",
+                    "502",
+                    "503",
+                    "504",
+                    "529",
+                    "429",
+                    "401",
+                    "403",
+                )
+            ):
+                _record_api_error(body, emit_notice=True)
 
     def _drain_transcript() -> None:
         tp = transcript_path_ref[0]
@@ -2553,9 +2854,15 @@ def _run_claude_interactive(
             if not isinstance(rec, dict):
                 continue
             last_activity[0] = time.monotonic()
+            if rec.get("isSidechain") or rec.get("isMeta"):
+                continue
             rtype = rec.get("type")
             # Track Claude Code's native mid-turn steer queue-operation & post-steer LLM activity
             if rtype == "queue-operation":
+                q_content = str(rec.get("content") or "").lstrip()
+                # Ignore internal background task notifications so they never skew user steer counters
+                if q_content.startswith("<task-notification>"):
+                    continue
                 op_name = str(rec.get("operation") or "").lower()
                 reason = str(rec.get("reason") or "").lower()
                 with state_lock:
@@ -2563,34 +2870,113 @@ def _run_claude_interactive(
                         steer_queue_depth[0] += 1
                     elif op_name in ("remove", "dequeue"):
                         steer_queue_depth[0] = max(0, steer_queue_depth[0] - 1)
-                        if reason == "absorbed_mid_turn":
-                            steer_absorbed[0] = True
+                        if op_name == "dequeue" or reason == "absorbed_mid_turn":
+                            if steer_consumed_count[0] < steer_sent_count[0]:
+                                steer_consumed_count[0] += 1
+                            post_steer_api_started[0] = False
+                            post_steer_reply_seen[0] = False
                     elif op_name == "popall":
                         steer_queue_depth[0] = 0
-                if op_name == "enqueue":
+                if op_name in ("enqueue", "dequeue") or (op_name == "remove" and reason == "absorbed_mid_turn"):
                     _cancel_stop_grace()
                 continue
-            if rtype in ("api-request", "api-request-blob"):
+            if rtype == "api-request":
+                with state_lock:
+                    saw_initial_turn_activity[0] = True
+                digest = str(rec.get("requestDigest") or "")
+                tail_items = rec.get("tail")
+                has_base = bool(rec.get("base"))
+                is_retry = (has_base and isinstance(tail_items, list) and len(tail_items) == 0) or (
+                    bool(digest) and digest == last_api_req_digest[0]
+                )
+                if is_retry:
+                    _drain_debug_log()
+                    with state_lock:
+                        api_retry_count[0] += 1
+                        retry_n = api_retry_count[0]
+                        err_brief = last_api_error[0]
+                    if err_brief:
+                        on_tool(f"⚠ Claude API 重试中（第 {retry_n} 次）：{err_brief[:160]}")
+                    else:
+                        on_tool(f"⚠ Claude API 请求失败，正在重试（第 {retry_n} 次）…")
+                    continue
+                _notify_prompt_submitted()
                 should_cancel = False
                 with state_lock:
-                    if steer_sent_count[0] > 0 and (time.monotonic() - steer_last_sent_at[0]) >= 0.05:
-                        post_steer_activity[0] = True
+                    api_retry_count[0] = 0
+                    if digest:
+                        last_api_req_digest[0] = digest
+                    if (
+                        steer_sent_count[0] > 0
+                        and steer_consumed_count[0] >= steer_sent_count[0]
+                        and steer_queue_depth[0] == 0
+                        and (time.monotonic() - steer_last_sent_at[0]) >= 0.05
+                    ):
+                        post_steer_api_started[0] = True
                         should_cancel = True
                 if should_cancel:
                     _cancel_stop_grace()
+                continue
+            if rtype == "api-request-blob":
+                continue
+            if rtype == "system" and rec.get("subtype") == "turn_duration":
+                with state_lock:
+                    failed_no_text = turn_failed[0] and not collected and bool(last_api_error[0])
+                    steered_turn_done = (
+                        steer_sent_count[0] > 0
+                        and steer_consumed_count[0] >= steer_sent_count[0]
+                        and steer_queue_depth[0] == 0
+                        and (post_steer_reply_seen[0] or post_steer_api_started[0])
+                    )
+                if failed_no_text or steered_turn_done:
+                    _cancel_stop_grace()
+                    with state_lock:
+                        turn_ended[0] = True
+                        stop_hook_at[0] = time.monotonic()
+                    stop_ev.set()
                 continue
             rec_uid = str(rec.get("uuid") or "")
             msg_obj = rec.get("message")
             if not isinstance(msg_obj, dict):
                 continue
+            if rtype == "user":
+                u_content = msg_obj.get("content")
+                if isinstance(u_content, str):
+                    u_stripped = u_content.lstrip()
+                    if u_stripped and not u_stripped.startswith(("<command-", "<local-command-")):
+                        with state_lock:
+                            saw_initial_turn_activity[0] = True
             content = msg_obj.get("content")
             if not isinstance(content, list):
                 continue
             if rtype == "assistant":
+                rec_model = str(msg_obj.get("model") or "")
+                is_api_err = bool(rec.get("isApiErrorMessage"))
+                if is_api_err:
+                    err_parts = [
+                        str(b.get("text") or "").strip()
+                        for b in content
+                        if isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip()
+                    ]
+                    if err_parts:
+                        _record_api_error(" ".join(err_parts), emit_notice=True, prefix="⚠ Claude 接口报错")
+                    with state_lock:
+                        saw_initial_turn_activity[0] = True
+                        turn_failed[0] = True
+                    continue
+                if rec_model == "<synthetic>":
+                    # Claude Code writes synthetic repair records (e.g. "No response requested.")
+                    # when resuming a session whose prior turn was interrupted before an assistant reply.
+                    continue
                 with state_lock:
-                    if steer_sent_count[0] > 0 and (time.monotonic() - steer_last_sent_at[0]) >= 0.05:
-                        post_steer_activity[0] = True
-                _cancel_stop_grace()
+                    saw_initial_turn_activity[0] = True
+                    api_retry_count[0] = 0
+                    if (
+                        steer_sent_count[0] > 0
+                        and steer_consumed_count[0] >= steer_sent_count[0]
+                        and (time.monotonic() - steer_last_sent_at[0]) >= 0.05
+                    ):
+                        post_steer_reply_seen[0] = True
                 for bi, blk in enumerate(content):
                     if not isinstance(blk, dict):
                         continue
@@ -2671,11 +3057,18 @@ def _run_claude_interactive(
             resp_obj: dict[str, Any] = {}
 
             if ev_name == "UserPromptSubmit":
+                first_submit = False
                 with state_lock:
                     if not saw_initial_prompt_submit[0]:
                         saw_initial_prompt_submit[0] = True
+                        first_submit = True
                     else:
-                        steer_submit_count[0] += 1
+                        if steer_consumed_count[0] < steer_sent_count[0]:
+                            steer_consumed_count[0] += 1
+                        post_steer_api_started[0] = False
+                        post_steer_reply_seen[0] = False
+                if first_submit:
+                    _notify_prompt_submitted()
                 _cancel_stop_grace()
 
             elif ev_name == "PreToolUse":
@@ -2688,8 +3081,12 @@ def _run_claude_interactive(
                 with state_lock:
                     active_tools.add(tid)
                     had_tool[0] = True
-                    if steer_sent_count[0] > 0 and (time.monotonic() - steer_last_sent_at[0]) >= 0.05:
-                        post_steer_activity[0] = True
+                    if (
+                        steer_sent_count[0] > 0
+                        and steer_consumed_count[0] >= steer_sent_count[0]
+                        and (time.monotonic() - steer_last_sent_at[0]) >= 0.05
+                    ):
+                        post_steer_reply_seen[0] = True
                 _emit_tl({"op": "tool_start", "id": tid, "name": tname, "title": title, "detail": detail})
                 on_tool(title)
                 if tname == "AskUserQuestion" and isinstance(tinp, dict):
@@ -2781,29 +3178,56 @@ def _run_claude_interactive(
                 _drain_transcript()
 
             elif ev_name == "Stop":
-                if isinstance(payload.get("last_assistant_message"), str):
+                raw_stop_msg = payload.get("last_assistant_message")
+                if (
+                    isinstance(raw_stop_msg, str)
+                    and raw_stop_msg.strip()
+                    and raw_stop_msg.strip() != "No response requested."
+                ):
                     with state_lock:
-                        last_stop_message[0] = payload["last_assistant_message"]
+                        last_stop_message[0] = raw_stop_msg
                 _drain_transcript()
                 with state_lock:
-                    unsubmitted = steer_sent_count[0] > steer_submit_count[0]
+                    unaccounted = steer_sent_count[0] > steer_consumed_count[0]
                     queued_left = steer_queue_depth[0] > 0
                     steer_unanswered = (
                         steer_sent_count[0] > 0
-                        and not post_steer_activity[0]
-                        and not steer_absorbed[0]
+                        and not (post_steer_reply_seen[0] or post_steer_api_started[0])
                     )
-                    need_grace = unsubmitted or queued_left or steer_unanswered
+                    need_grace = unaccounted or queued_left or steer_unanswered
                 if need_grace:
                     # A late steer may be queued to launch a follow-up turn right after this Stop;
                     # arm a short grace timer so Turn 2 cancels it cleanly, while absorbed/idle stops NEVER hang!
-                    _arm_stop_grace(3.5)
+                    _arm_stop_grace(4.5)
                 else:
                     _cancel_stop_grace()
                     with state_lock:
                         turn_ended[0] = True
                         stop_hook_at[0] = time.monotonic()
                     stop_ev.set()
+
+            elif ev_name == "StopFailure":
+                _drain_debug_log()
+                raw_err = str(
+                    payload.get("last_assistant_message")
+                    or payload.get("error_details")
+                    or payload.get("message")
+                    or payload.get("error")
+                    or ""
+                ).strip()
+                if raw_err:
+                    _record_api_error(raw_err, emit_notice=True, prefix="⚠ Claude 接口报错")
+                else:
+                    with state_lock:
+                        if not last_api_error[0]:
+                            last_api_error[0] = "Claude Code 请求失败（StopFailure）"
+                _drain_transcript()
+                _cancel_stop_grace()
+                with state_lock:
+                    turn_failed[0] = True
+                    turn_ended[0] = True
+                    stop_hook_at[0] = time.monotonic()
+                stop_ev.set()
 
             body_bytes = json.dumps(resp_obj, ensure_ascii=False).encode("utf-8")
             try:
@@ -2839,15 +3263,21 @@ def _run_claude_interactive(
             "PostToolUse": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]}],
             "PostToolUseFailure": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]}],
             "Stop": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]}],
+            "StopFailure": [{"matcher": "", "hooks": [{"type": "http", "url": hook_url, "timeout": 20}]}],
         }
     }
 
     settings_file = ""
-    proc = None
+    proc_ref: list[Any] = [None]
     pty_buf: list[str] = []
     pty_buf_lock = threading.Lock()
+    pty_last_rx = [0.0]
     stop_bg = threading.Event()
     trust_handled = [False]
+    t_pty: threading.Thread | None = None
+
+    if resuming and resume_file_size >= 20 * 1024 * 1024:
+        on_tool(f"正在加载 Claude 历史会话（{resume_file_size / (1024 * 1024):.0f} MB）…")
 
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".json", prefix="cc_hooks_", delete=False, encoding="utf-8") as tf:
@@ -2855,6 +3285,13 @@ def _run_claude_interactive(
             settings_file = tf.name
 
         args: list[str] = ["--ax-screen-reader", "--settings", settings_file]
+        if _claude_supports_debug_file(exe):
+            try:
+                with tempfile.NamedTemporaryFile("w", suffix=".log", prefix="cc_dbg_", delete=False, encoding="utf-8") as df:
+                    debug_log_file = df.name
+                args.extend(["--debug", "api", "--debug-file", debug_log_file])
+            except OSError:
+                debug_log_file = ""
         if resuming:
             args.extend(["--resume", active_sid])
         else:
@@ -2892,40 +3329,46 @@ def _run_claude_interactive(
         env["NO_PROXY"] = ",".join(no_px_parts)
         env["no_proxy"] = env["NO_PROXY"]
 
-        proc = winpty.PtyProcess.spawn(cmd, cwd=work_path, env=env, dimensions=(40, 140))
+        proc_ref[0] = _DirectWinPty.spawn(cmd, cwd=work_path, env=env, dimensions=(40, 140))
 
         def _kill_pty() -> None:
-            if proc is not None:
+            p_cur = proc_ref[0]
+            if p_cur is not None:
                 try:
-                    if proc.isalive():
-                        proc.write("\x03")
+                    if p_cur.isalive():
+                        p_cur.write("\x03")
                 except Exception:
                     pass
                 try:
-                    if proc.isalive():
-                        proc.terminate(force=True)
+                    p_cur.close(force=True)
                 except Exception:
-                    pass
+                    try:
+                        if p_cur.isalive():
+                            p_cur.terminate(force=True)
+                    except Exception:
+                        pass
             stop_ev.set()
 
         cancel_token.register_closer(_kill_pty)
 
         def _write_bracketed_paste(text: str) -> bool:
-            if proc is None or not proc.isalive():
+            p_cur = proc_ref[0]
+            if p_cur is None or not p_cur.isalive():
                 return False
             clean = (text or "").replace("\r\n", "\n").replace("\r", "\n").replace("\x1b[201~", "")
             try:
-                proc.write("\x1b[200~")
+                p_cur.write("\x1b[200~")
                 chunk_sz = 2048
                 for i in range(0, len(clean), chunk_sz):
-                    if not proc.isalive() or cancel_token.cancelled:
+                    if not p_cur.isalive() or cancel_token.cancelled:
                         return False
-                    proc.write(clean[i : i + chunk_sz])
+                    p_cur.write(clean[i : i + chunk_sz])
                     if i + chunk_sz < len(clean):
                         time.sleep(0.01)
-                proc.write("\x1b[201~")
-                time.sleep(0.16)
-                proc.write("\r")
+                p_cur.write("\x1b[201~")
+                settle_s = 0.28 if (len(clean) > 1500 or "\n" in clean) else 0.18
+                time.sleep(settle_s)
+                p_cur.write("\r")
                 last_activity[0] = time.monotonic()
                 return True
             except Exception:
@@ -2947,34 +3390,42 @@ def _run_claude_interactive(
                 ],
             )
             ans = _ask_interaction(on_interaction, req, waiting_interaction, last_activity)
+            p_cur = proc_ref[0]
             if not ans.cancelled and ans.kind in ("allow", "allow_session"):
                 try:
-                    if proc is not None and proc.isalive():
-                        proc.write("y\r")
+                    if p_cur is not None and p_cur.isalive():
+                        p_cur.write("y\r")
                 except Exception:
                     pass
             else:
                 trust_denied[0] = True
                 try:
-                    if proc is not None and proc.isalive():
-                        proc.write("n\r")
+                    if p_cur is not None and p_cur.isalive():
+                        p_cur.write("n\r")
                 except Exception:
                     pass
                 stop_ev.set()
 
         def _pty_reader() -> None:
-            while proc is not None and proc.isalive() and not stop_bg.is_set():
+            while not stop_bg.is_set():
+                p_cur = proc_ref[0]
+                if p_cur is None or not p_cur.isalive():
+                    break
                 try:
-                    data = proc.read(4096)
+                    data = p_cur.read_nonblocking(4096)
                 except EOFError:
                     break
                 except Exception:
                     break
                 if not data:
+                    stop_bg.wait(0.02)
                     continue
-                last_activity[0] = time.monotonic()
+                now_mono = time.monotonic()
+                last_activity[0] = now_mono
                 clean = _ANSI_STRIP_RE.sub("", data)
                 with pty_buf_lock:
+                    if clean:
+                        pty_last_rx[0] = now_mono
                     pty_buf.append(clean)
                     if len(pty_buf) > 200:
                         joined_tmp = "".join(pty_buf)[-12000:]
@@ -2987,10 +3438,20 @@ def _run_claude_interactive(
                 ):
                     trust_handled[0] = True
                     threading.Thread(target=_handle_trust_prompt, daemon=True).start()
+                # Backup PTY error/retry detection when --debug-file is unavailable
+                for pty_ln in clean.splitlines():
+                    ps = pty_ln.strip().lstrip("$❯> ").strip()
+                    if not ps:
+                        continue
+                    if "API Error:" in ps:
+                        _record_api_error(ps[ps.find("API Error:") :], emit_notice=True, prefix="⚠ Claude 接口报错")
+                    elif "Retrying in " in ps and "attempt " in ps:
+                        _record_api_error(ps, emit_notice=True, prefix="⚠ Claude API 重试中")
             stop_ev.set()
 
         def _tailer_loop() -> None:
             while not stop_bg.wait(0.14):
+                _drain_debug_log()
                 _drain_transcript()
 
         idle_limit = 0 if timeout <= 0 else max(15, int(timeout))
@@ -3020,31 +3481,30 @@ def _run_claude_interactive(
         t_tail.start()
         t_watch.start()
 
-        # Wait for Claude interactive prompt to become ready (up to 20s, pausing while trust modal is open)
-        ready_deadline = time.monotonic() + 20.0
+        # Wait for Claude interactive prompt to genuinely mount (longer grace for large --resume transcripts)
+        if resuming and resume_file_size >= 50 * 1024 * 1024:
+            ready_wait = 60.0
+        elif resuming:
+            ready_wait = 45.0
+        else:
+            ready_wait = 25.0
+        prompt_ready = False
+        ready_deadline = time.monotonic() + ready_wait
         while time.monotonic() < ready_deadline:
-            if cancel_token.cancelled or trust_denied[0] or not proc.isalive():
+            p_cur = proc_ref[0]
+            if cancel_token.cancelled or trust_denied[0] or p_cur is None or not p_cur.isalive():
                 break
             if waiting_interaction[0] > 0:
-                ready_deadline = time.monotonic() + 15.0
+                ready_deadline = time.monotonic() + 20.0
                 time.sleep(0.2)
                 continue
             with pty_buf_lock:
                 joined_now = "".join(pty_buf)
-            tail_now = joined_now[-600:]
-            has_prompt_marker = (
-                'Try "' in joined_now
-                or "❯" in tail_now
-                or "\n$" in tail_now
-                or "\r$" in tail_now
-                or "\n>" in tail_now
-                or "Type a message" in tail_now
-                or "shortcuts" in tail_now
-                or ("Claude Code" in joined_now and ("$" in tail_now or ">" in tail_now))
-            )
-            if has_prompt_marker and "Enter y/n" not in tail_now and "Accessing workspace" not in tail_now:
+                rx_at = pty_last_rx[0]
+            if _claude_pty_prompt_ready(joined_now) and (rx_at <= 0.0 or (time.monotonic() - rx_at) >= 0.25):
+                prompt_ready = True
                 break
-            time.sleep(0.18)
+            time.sleep(0.15)
 
         if cancel_token.cancelled:
             return ExecutionResult(text="", session_id=active_sid if resuming else "", stopped=True)
@@ -3054,7 +3514,8 @@ def _run_claude_interactive(
                 session_id=active_sid if resuming else "",
                 error="已拒绝 Claude Code 信任该工作目录，本次调用已取消。",
             )
-        if not proc.isalive():
+        p_cur = proc_ref[0]
+        if p_cur is None or not p_cur.isalive():
             with pty_buf_lock:
                 err_tail = "".join(pty_buf).strip()[-500:]
             if resuming:
@@ -3067,21 +3528,32 @@ def _run_claude_interactive(
                 )
             return ExecutionResult(text="", error=f"Claude Code 交互模式启动失败：{err_tail or '进程提前退出'}")
 
-        time.sleep(0.25)
+        if not prompt_ready:
+            with pty_buf_lock:
+                joined_after_wait = "".join(pty_buf)
+            if "Claude Code" not in joined_after_wait and "[Screen Reader Mode" not in joined_after_wait:
+                return ExecutionResult(
+                    text="",
+                    session_id=active_sid if resuming else "",
+                    error=f"Claude Code 交互终端启动超时（{int(ready_wait)}s 未就绪），请重试。",
+                )
+
+        time.sleep(0.20)
         if not _write_bracketed_paste(prompt):
             return ExecutionResult(text="", error="向 Claude Code 交互终端发送提示词失败。")
 
         if live_handle is not None:
             def _do_pty_steer(steer_txt: str, _imgs: list[str]) -> bool:
-                if cancel_token.cancelled or stop_ev.is_set() or proc is None or not proc.isalive():
+                p_now = proc_ref[0]
+                if cancel_token.cancelled or stop_ev.is_set() or p_now is None or not p_now.isalive():
                     return False
                 _cancel_stop_grace()
                 _drain_transcript()
                 with state_lock:
                     steer_sent_count[0] += 1
                     steer_last_sent_at[0] = time.monotonic()
-                    post_steer_activity[0] = False
-                    steer_absorbed[0] = False
+                    post_steer_api_started[0] = False
+                    post_steer_reply_seen[0] = False
                 ok = _write_bracketed_paste(steer_txt)
                 if not ok:
                     with state_lock:
@@ -3103,12 +3575,48 @@ def _run_claude_interactive(
 
             live_handle.attach(_do_pty_steer, mode_label="claude_interactive")
 
-        # Wait for Stop hook (or process exit / cancellation)
+        # Wait for Stop hook (or process exit / cancellation), verifying initial prompt submission so
+        # swallowed pastes / dropped Enter keys never hang silently forever.
+        prompt_sent_at = time.monotonic()
+        enter_retried = False
+        repaste_retried = False
         while not stop_ev.wait(0.2):
             if cancel_token.cancelled:
                 break
-            if proc is None or not proc.isalive():
+            p_now = proc_ref[0]
+            if p_now is None or not p_now.isalive():
                 break
+            if waiting_interaction[0] > 0:
+                prompt_sent_at = time.monotonic()
+                continue
+            if not _has_initial_submission():
+                since_sent = time.monotonic() - prompt_sent_at
+                if not enter_retried and since_sent >= 3.5:
+                    enter_retried = True
+                    try:
+                        p_now.write("\r")
+                    except Exception:
+                        pass
+                elif not repaste_retried and since_sent >= 8.5:
+                    repaste_retried = True
+                    with pty_buf_lock:
+                        joined_retry = "".join(pty_buf)
+                    recent_pty = joined_retry[-400:]
+                    if "[Pasted text" in recent_pty:
+                        try:
+                            p_now.write("\r")
+                        except Exception:
+                            pass
+                    elif _claude_pty_prompt_ready(joined_retry):
+                        _write_bracketed_paste(prompt)
+                elif since_sent >= 18.0:
+                    with state_lock:
+                        submit_failed[0] = True
+                        submit_error[0] = (
+                            "Claude Code 交互终端未确认接收指令（可能仍在加载超大会话或粘贴未被提交），"
+                            "已中止等待；请重试。"
+                        )
+                    break
 
         # Brief drain so final JSONL assistant records flushed ~200ms after Stop are captured cleanly
         if turn_ended[0] and not cancel_token.cancelled:
@@ -3131,37 +3639,56 @@ def _run_claude_interactive(
                 time.sleep(0.08)
 
         # Graceful /exit so Claude finishes writing session state cleanly
-        if proc is not None and proc.isalive() and not cancel_token.cancelled:
+        p_exit = proc_ref[0]
+        if p_exit is not None and p_exit.isalive() and not cancel_token.cancelled and not submit_failed[0]:
             try:
-                proc.write("/exit\r")
+                p_exit.write("/exit\r")
                 t_end = time.monotonic() + 2.0
-                while proc.isalive() and time.monotonic() < t_end:
+                while p_exit.isalive() and time.monotonic() < t_end:
                     time.sleep(0.1)
             except Exception:
                 pass
+        p_exit = None
     finally:
         _cancel_stop_grace()
         stop_bg.set()
         if live_handle is not None:
             live_handle.detach()
-        if proc is not None:
+        if t_pty is not None and t_pty.is_alive():
+            try:
+                t_pty.join(timeout=0.5)
+            except Exception:
+                pass
+        p_cur = proc_ref[0]
+        proc_ref[0] = None
+        if p_cur is not None:
             try:
                 cancel_token.unregister_closer(_kill_pty)
             except Exception:
                 pass
             try:
-                if proc.isalive():
-                    proc.terminate(force=True)
+                p_cur.close(force=True)
             except Exception:
-                pass
+                try:
+                    if p_cur.isalive():
+                        p_cur.terminate(force=True)
+                except Exception:
+                    pass
+            p_cur = None
         try:
             srv.shutdown()
             srv.server_close()
         except Exception:
             pass
+        _drain_debug_log()
         if settings_file:
             try:
                 os.unlink(settings_file)
+            except OSError:
+                pass
+        if debug_log_file:
+            try:
+                os.unlink(debug_log_file)
             except OSError:
                 pass
 
@@ -3170,21 +3697,43 @@ def _run_claude_interactive(
         final_text = "".join(collected).strip()
         stop_fb = last_stop_message[0].strip()
         busy_flag = bool(active_tools) or had_tool[0]
+        api_err = last_api_error[0].strip()
 
-    if not final_text and stop_fb:
+    if not final_text and stop_fb and stop_fb != "No response requested.":
         final_text = stop_fb
         _emit_tl({"op": "text_delta", "id": "cc_stop_fb", "delta": final_text})
         on_delta(final_text)
 
     if cancel_token.cancelled:
-        return ExecutionResult(text=final_text, session_id=active_sid, meta=elapsed, stopped=True)
-    if timed_out[0]:
-        lim_shown = tool_grace if busy_flag else idle_limit
         return ExecutionResult(
             text=final_text,
             session_id=active_sid,
             meta=elapsed,
-            error=f"Claude Code 交互模式无新输出超时（连续 {lim_shown}s 无进展；可在「设置 → 超时(秒)」设为 0 取消限时）",
+            error=api_err if not final_text else "",
+            stopped=True,
+        )
+    if submit_failed[0] and not final_text:
+        return ExecutionResult(
+            text="",
+            session_id=active_sid if resuming else "",
+            meta=elapsed,
+            error=submit_error[0] or "Claude Code 交互终端未确认接收指令，请重试。",
+        )
+    if timed_out[0]:
+        lim_shown = tool_grace if busy_flag else idle_limit
+        extra_err = f"；最近接口报错：{api_err}" if api_err else ""
+        return ExecutionResult(
+            text=final_text,
+            session_id=active_sid,
+            meta=elapsed,
+            error=f"Claude Code 交互模式无新输出超时（连续 {lim_shown}s 无进展{extra_err}；可在「设置 → 超时(秒)」设为 0 取消限时）",
+        )
+    if not final_text and api_err:
+        return ExecutionResult(
+            text="",
+            session_id=active_sid,
+            meta=elapsed,
+            error=f"Claude Code 接口请求失败：{api_err}",
         )
     if not final_text and not turn_ended[0]:
         if resuming:
@@ -3485,6 +4034,8 @@ def _run_claude(
                         on_tool(title)
         elif ev_type == "assistant":
             msg = ev.get("message") or {}
+            if msg.get("model") == "<synthetic>" and not ev.get("isApiErrorMessage"):
+                return
             content = msg.get("content") or []
             if isinstance(content, list):
                 for block in content:
@@ -3513,7 +4064,7 @@ def _run_claude(
             if ev.get("is_error"):
                 err_txt = str(ev.get("result") or ev.get("error") or "Claude 执行出错")
                 error_lines.append(err_txt)
-            elif isinstance(ev.get("result"), str) and ev["result"]:
+            elif isinstance(ev.get("result"), str) and ev["result"] and ev["result"].strip() != "No response requested.":
                 result_fallback = ev["result"]
             dur = ev.get("duration_ms")
             if isinstance(dur, (int, float)) and dur > 0:
@@ -4263,6 +4814,11 @@ def _run_codex_app_server(
                     _emit_tl({"op": "thinking_done", "id": iid})
                     _emit_tl({"op": "thinking_done", "id": f"{iid}_fb"})
                 on_tool("Codex 推理中…")
+            elif itype in ("imageView", "image_view", "view_image"):
+                event = _codex_image_event(item, iid, is_start)
+                _emit_tl(event)
+                if event["op"] == "tool_start":
+                    on_tool(event["title"])
             elif itype in ("imageGeneration", "image_generation", "image_generation_call"):
                 is_image_task[0] = True
                 if is_start:
@@ -4766,6 +5322,12 @@ def _run_codex(
                     if ev_type == "item.completed":
                         on_timeline({"op": "thinking_done", "id": iid})
                 on_tool("Codex 推理中…")
+            elif itype in ("imageView", "image_view", "view_image"):
+                event = _codex_image_event(item, iid, ev_type == "item.started")
+                if on_timeline is not None:
+                    on_timeline(event)
+                if event["op"] == "tool_start":
+                    on_tool(event["title"])
             elif itype in ("image_generation", "image_generation_call"):
                 is_image_task[0] = True
                 if on_timeline is not None:
@@ -4802,10 +5364,12 @@ def _run_codex(
             elif itype == "mcp_tool_call":
                 tname = str(item.get("tool") or item.get("name") or "MCP")
                 if on_timeline is not None:
-                    if ev_type == "item.completed":
-                        on_timeline({"op": "tool_update", "id": iid, "status": "done"})
-                    else:
-                        on_timeline({"op": "tool_start", "id": iid, "name": tname, "title": tname, "detail": ""})
+                    title, detail = format_tool_step(tname, item.get("arguments"))
+                    done = ev_type == "item.completed"
+                    failed = item.get("error") or item.get("status") == "failed"
+                    on_timeline({"op": "tool_update" if done else "tool_start", "id": iid, "name": tname,
+                                 "title": title, "detail": detail,
+                                 "status": ("error" if failed else "done") if done else "running"})
                 on_tool(f"调用工具: {tname}")
 
     # Image generation & long Codex tool calls emit zero stdout lines for 3-6+ minutes while working.

@@ -952,8 +952,12 @@ def _load_claude_messages(session_id: str, limit: int = 80) -> list[dict[str, st
                 msg = obj.get("message") or {}
                 if not isinstance(msg, dict):
                     continue
+                if otype == "assistant" and msg.get("model") == "<synthetic>" and not obj.get("isApiErrorMessage"):
+                    continue
                 text = _extract_claude_content_text(msg.get("content"))
                 if not text:
+                    continue
+                if otype == "assistant" and text.strip() == "No response requested.":
                     continue
                 if otype == "user" and (text.startswith("<command-") or text.startswith("<local-command-")):
                     continue

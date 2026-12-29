@@ -1,6 +1,8 @@
 """Antialiased icons, brand image avatars, WeChat group avatars, and inline thumbnails."""
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import lru_cache
 from io import BytesIO
 import math
 from pathlib import Path
@@ -254,6 +256,33 @@ def make_group_avatar(
 
     cache[key] = photo
     return photo
+
+
+_preview_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="read-preview")
+
+
+@lru_cache(maxsize=96)
+def request_read_preview(path: str, mtime_ns: int, width: int, height: int, radius: int) -> Future:
+    """Share pending work across streaming redraws. Only the main thread touches Tk."""
+    return _preview_pool.submit(_read_preview_png, path, width, height, radius)
+
+
+def _read_preview_png(path: str, width: int, height: int, radius: int) -> bytes | None:
+    if not _HAS_PIL:
+        return None
+    try:
+        with Image.open(path) as source:
+            source.draft("RGB", (width, height))
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail((width, height), Image.Resampling.LANCZOS)
+            flat = Image.new("RGBA", image.size, "#FFFFFF")
+            flat.alpha_composite(image.convert("RGBA"))
+        thumb = _round_clip_pil(flat, min(radius, min(flat.size) // 2)) if min(flat.size) > 2 else flat
+        out = BytesIO()
+        thumb.save(out, format="PNG")
+        return out.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError, SyntaxError):
+        return None
 
 
 def make_inline_thumbnail(

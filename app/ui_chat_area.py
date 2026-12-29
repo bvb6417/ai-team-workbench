@@ -9,8 +9,10 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from tkinter import font as tkfont, ttk
@@ -65,7 +67,7 @@ from tkwebui.tcl_bridge import additive_styles as _tkwebui_additive_styles
 
 from .latex_render import looks_like_inline_math, prettify_latex_fallback, render_latex_photo
 from .markdown_render import MdBlock, parse_markdown_blocks
-from .models import ENGINE_META, ChatMessage, Employee
+from .models import ENGINE_META, IMAGE_EXTS, ChatMessage, Employee, read_image_path
 from .paths import get_app_dir, resolve_engine_avatar, resolve_user_avatar
 from .ui_icons import (
     make_avatar,
@@ -73,6 +75,7 @@ from .ui_icons import (
     make_emoji_photo,
     make_file_badge_icon,
     make_inline_thumbnail,
+    request_read_preview,
     vector_icon,
 )
 
@@ -87,7 +90,6 @@ ERROR_BORDER = "#F3B6B6"
 CODE_BG = "#F2F4F8"
 USER_CODE_BG = "#84DF58"
 
-IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 CODE_EXTS = {
     ".js", ".ts", ".tsx", ".jsx", ".html", ".css", ".cpp", ".c", ".h", ".rs", ".go",
     ".java", ".sh", ".ps1", ".bat", ".yaml", ".yml", ".toml", ".sql", ".xml", ".ini",
@@ -119,22 +121,171 @@ def open_path_default(path: str) -> bool:
         return False
 
 
+def _win_reveal_via_shell(norm_path: str) -> bool:
+    """Use Win32 SHOpenFolderAndSelectItems (immune to spaces, commas, quotes, and explorer /select parsing bugs)."""
+    from ctypes import wintypes
+
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+
+    shell32.ILCreateFromPathW.argtypes = [wintypes.LPCWSTR]
+    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
+    shell32.SHOpenFolderAndSelectItems.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD]
+    shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
+    shell32.ILFree.argtypes = [ctypes.c_void_p]
+    shell32.ILFree.restype = None
+
+    co_hr = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    need_uninit = co_hr in (0, 1)  # S_OK or S_FALSE
+    pidl = None
+    try:
+        pidl = shell32.ILCreateFromPathW(norm_path)
+        if not pidl:
+            return False
+        hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
+        return hr >= 0
+    finally:
+        if pidl:
+            shell32.ILFree(pidl)
+        if need_uninit:
+            ole32.CoUninitialize()
+
+
 def reveal_in_explorer(path: str) -> bool:
     p = Path(path)
-    target = p if p.exists() else p.parent
+    existed = p.exists()
+    target = p if existed else p.parent
     if not target.exists():
         return False
     try:
         if sys.platform == "win32":
-            if p.is_file():
-                subprocess.Popen(["explorer", f"/select,{os.path.normpath(str(p))}"])
-            else:
-                os.startfile(str(target))
+            norm = os.path.normpath(os.path.abspath(str(target)))
+            is_drive_root = (len(norm) <= 3 and norm.endswith(":\\"))
+            if is_drive_root or (not existed and target.is_dir()):
+                os.startfile(norm)
+                return True
+
+            # Run Win32 Shell COM call on an STA worker thread so Tk's main loop never blocks or clashes on COM apartment
+            def _worker() -> None:
+                ok = False
+                try:
+                    ok = _win_reveal_via_shell(norm)
+                except Exception:
+                    ok = False
+                if not ok:
+                    try:
+                        # Raw command string puts quotes strictly AFTER `/select,` (never `"/select,..."`!)
+                        subprocess.Popen(f'explorer.exe /select,"{norm}"')
+                    except Exception:
+                        try:
+                            os.startfile(str(target.parent if target.is_file() else target))
+                        except Exception:
+                            pass
+
+            threading.Thread(target=_worker, name="WinRevealExplorer", daemon=True).start()
+            return True
         elif sys.platform == "darwin":
             subprocess.Popen(["open", "-R", str(p)] if p.is_file() else ["open", str(target)])
         else:
             subprocess.Popen(["xdg-open", str(p.parent if p.is_file() else target)])
         return True
+    except Exception:
+        return False
+
+
+def copy_file_to_clipboard(path: str) -> bool:
+    """Copy a local file or folder into the OS clipboard as a real file object (CF_HDROP on Windows)."""
+    p = Path(path)
+    if not p.exists():
+        return False
+    norm = os.path.normpath(os.path.abspath(str(p)))
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+
+        CF_HDROP = 15
+        GMEM_MOVEABLE = 0x0002
+        GMEM_ZEROINIT = 0x0040
+        DROPEFFECT_COPY = 1
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.RegisterClipboardFormatW.argtypes = [wintypes.LPCWSTR]
+        user32.RegisterClipboardFormatW.restype = wintypes.UINT
+
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+        # DROPFILES header (20 bytes: pFiles=20, pt=(0,0), fNC=0, fWide=1) + UTF-16LE path + double NUL
+        drop_payload = struct.pack("<IIIII", 20, 0, 0, 0, 1) + norm.encode("utf-16-le") + b"\x00\x00\x00\x00"
+        effect_payload = struct.pack("<I", DROPEFFECT_COPY)
+
+        def _alloc_global(data: bytes) -> int:
+            hmem = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(data))
+            if not hmem:
+                return 0
+            ptr = kernel32.GlobalLock(hmem)
+            if not ptr:
+                kernel32.GlobalFree(hmem)
+                return 0
+            try:
+                ctypes.memmove(ptr, data, len(data))
+            finally:
+                kernel32.GlobalUnlock(hmem)
+            return int(hmem)
+
+        h_drop = _alloc_global(drop_payload)
+        if not h_drop:
+            return False
+        h_eff = _alloc_global(effect_payload)
+
+        opened = False
+        for _ in range(10):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.015)
+        if not opened:
+            kernel32.GlobalFree(h_drop)
+            if h_eff:
+                kernel32.GlobalFree(h_eff)
+            return False
+
+        try:
+            user32.EmptyClipboard()
+            if not user32.SetClipboardData(CF_HDROP, h_drop):
+                kernel32.GlobalFree(h_drop)
+                if h_eff:
+                    kernel32.GlobalFree(h_eff)
+                return False
+            # Clipboard now owns h_drop
+            if h_eff:
+                cf_eff = user32.RegisterClipboardFormatW("Preferred DropEffect")
+                if not cf_eff or not user32.SetClipboardData(cf_eff, h_eff):
+                    kernel32.GlobalFree(h_eff)
+            return True
+        finally:
+            user32.CloseClipboard()
     except Exception:
         return False
 
@@ -549,6 +700,9 @@ class SpeechBubble(ttk.Frame):
         self._link_targets: dict[str, LinkTarget] = {}
         self._link_press_info: tuple[int, int, str, tk.Text] | None = None
         self._inline_photos: list[tk.PhotoImage] = []
+        self._preview_jobs: list[tuple] = []
+        self._preview_cache: dict = {}
+        self._preview_poll: str | None = None
         self._media_photos: list[tk.PhotoImage] = []
         self._embedded_widgets: list[tk.Misc] = []
         self._embedded_syncs: list[Callable[[], bool]] = []
@@ -1237,11 +1391,16 @@ class SpeechBubble(ttk.Frame):
         self._tl_hover_tag = None
         self._tl_press_info = None
         self._inline_photos.clear()
+        self._preview_jobs.clear()
+        if self._preview_poll is not None:
+            self.after_cancel(self._preview_poll)
+            self._preview_poll = None
 
     def _deactivate_timeline_view(self) -> None:
         if not self._tl_active:
             return
         self._tl_active = False
+        self._preview_cache.clear()
         self._tl_sig = None
         self._tl_last_args = None
         self._render_sig = None
@@ -1396,6 +1555,56 @@ class SpeechBubble(ttk.Frame):
             if self._on_timeline_layout_changed is not None:
                 self._on_timeline_layout_changed()
 
+    def _insert_read_preview(self, path: str, workdir: str, extra_dirs: list[str] | None) -> None:
+        target = _resolve_target(path, Path(path).name, workdir, extra_dirs)
+        if not target or target.kind != "image":
+            return
+        t = self.text
+        try:
+            stamp = Path(target.target).stat().st_mtime_ns
+        except (OSError, ValueError):
+            t.insert("end", "原图已移动或无法访问\n", ("tl_proc_note",))
+            return
+        width, height = min(self.px(186), self._current_target_w - self.px(34)), self.px(108)
+        job = request_read_preview(target.target, stamp, width, height, self.px(5))
+        tag = f"link_{len(self._link_targets)}"
+        self._link_targets[tag] = target
+        photo = self._preview_cache.get(job)
+        if photo is None:
+            photo = tk.PhotoImage(master=t, width=width, height=height)
+            photo.put("#F1F5F9", to=(0, 0, width, height))
+            self._preview_jobs.append((job, photo))
+            if self._preview_poll is None:
+                self._preview_poll = self.after_idle(self._paint_read_previews)
+        self._inline_photos.append(photo)
+        start = t.index("end-1c")
+        t.image_create("end", image=photo, padx=self.px(22), pady=self.px(4))
+        for name in (tag, "link_base"):
+            t.tag_add(name, start, "end-1c")
+        t.insert("end", "\n", ("tl_tool_row",))
+
+    def _paint_read_previews(self) -> None:
+        self._preview_poll = None
+        pending = []
+        for job, photo in self._preview_jobs:
+            if not job.done():
+                pending.append((job, photo))
+                continue
+            data = job.result()
+            photo.blank()
+            if data:
+                image = tk.PhotoImage(master=self, data=data, format="png")
+            else:
+                image = make_file_badge_icon(self, "img", size=self.px(28))
+            y = (photo.height() - image.height()) // 2
+            self.tk.call(str(photo), "copy", str(image), "-to", 0, y)
+            if len(self._preview_cache) >= 32:
+                self._preview_cache.pop(next(iter(self._preview_cache)))
+            self._preview_cache[job] = photo
+        self._preview_jobs = pending
+        if pending:
+            self._preview_poll = self.after(32, self._paint_read_previews)
+
     def set_timeline(
         self,
         timeline: list[dict],
@@ -1504,7 +1713,7 @@ class SpeechBubble(ttk.Frame):
                 sig_items.append((kind, sid, s.get("text"), done, exp))
             elif kind == "tool":
                 exp = bool(self._tl_expand_state.get(sid, False))
-                sig_items.append((kind, sid, s.get("title"), s.get("detail"), s.get("status"), s.get("output"), exp))
+                sig_items.append((kind, sid, s.get("name"), s.get("title"), s.get("detail"), s.get("status"), s.get("output"), exp))
             else:
                 sig_items.append((kind, sid, s.get("text"), bool(s.get("_is_error"))))
         sig = (
@@ -1522,6 +1731,8 @@ class SpeechBubble(ttk.Frame):
         if sig == self._tl_sig:
             return
         self._tl_sig = sig
+        if not proc_expanded:
+            self._preview_cache.clear()
 
         self._clear_embedded_widgets()
         self._clear_dynamic_tags()
@@ -1650,6 +1861,9 @@ class SpeechBubble(ttk.Frame):
                         if has_det:
                             t.insert("end", "  ▾" if expanded else "  ▸", (*row_base, "tl_tool_chev"))
                         t.insert("end", "\n", row_base)
+
+                        if image_path := read_image_path(seg):
+                            self._insert_read_preview(image_path, workdir, extra_workdirs)
 
                         if expanded:
                             det_lines: list[tuple[str, bool]] = []
@@ -3235,8 +3449,11 @@ class SpeechBubble(ttk.Frame):
                     p = Path(first_line)
                     try:
                         if p.exists():
-                            menu.add_command(label="打开文件夹" if p.is_dir() else "打开文件", command=lambda fp=str(p): self._open_or_warn(fp))
+                            is_d = p.is_dir()
+                            menu.add_command(label="打开文件夹" if is_d else "打开文件", command=lambda fp=str(p): self._open_or_warn(fp))
                             menu.add_command(label="打开所在文件夹", command=lambda fp=str(p): self._reveal_or_warn(fp))
+                            menu.add_command(label="复制文件夹" if is_d else "复制文件", command=lambda fp=str(p): self._copy_file_or_warn(fp))
+                            menu.add_command(label="复制文件路径", command=lambda fp=str(p): self._on_copy_text(fp))
                             menu.add_separator()
                     except OSError:
                         pass
@@ -3273,6 +3490,10 @@ class SpeechBubble(ttk.Frame):
                 menu.add_command(label="打开文件", command=lambda: self._open_or_warn(lt.target))
             menu.add_command(label="打开所在文件夹", command=lambda: self._reveal_or_warn(lt.target))
             menu.add_separator()
+            menu.add_command(
+                label="复制文件夹" if lt.kind == "dir" else "复制文件",
+                command=lambda: self._copy_file_or_warn(lt.target),
+            )
             menu.add_command(label="复制文件路径", command=lambda: self._on_copy_text(lt.target))
         menu.tk_popup(event.x_root, event.y_root)
 
@@ -3289,6 +3510,12 @@ class SpeechBubble(ttk.Frame):
     def _reveal_or_warn(self, path: str) -> None:
         if not reveal_in_explorer(path):
             self._on_notify(f"找不到路径：{path}", "warning")
+
+    def _copy_file_or_warn(self, path: str) -> None:
+        if copy_file_to_clipboard(path):
+            self._on_notify(f"已复制文件到剪贴板：{Path(path).name}", "success")
+        else:
+            self._on_notify(f"复制文件失败（文件不存在或剪贴板被占用）：{path}", "warning")
 
     def _fit_text_widget_size(
         self,
