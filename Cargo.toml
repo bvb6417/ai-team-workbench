@@ -1,0 +1,56 @@
+[package]
+name = "team-native"
+version = "2.0.0"
+edition = "2024"
+
+[dependencies]
+gpui = "=0.2.2"
+gpui-component = { path = "vendor/gpui-component" }
+gpui-component-assets = "=0.5.1"
+serde_json = "1"
+raw-window-handle = "0.6"
+async-channel = "2"
+
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+fs2 = "0.4"
+anyhow = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+crossbeam-channel = "0.5"
+ttf-parser = "0.25.1"
+tiny-skia = "0.11.4"
+url = "2.5"
+base64 = "0.22"
+p256 = { version = "0.13", features = ["ecdsa", "pem"] }
+sha2 = "0.10"
+ring = "0.17"
+qrcode = { version = "0.14", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+flate2 = "1"
+socket2 = "0.6"
+toml = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+rustls-pki-types = "1"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+winreg = "0.56"
+windows = { version = "0.61.3", features = ["Media_Core", "Media_SpeechSynthesis", "Storage_Streams", "Foundation_Collections","Win32_Media_MediaFoundation","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_System_Com","Win32_UI_Shell","Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_Security", "Win32_Storage_FileSystem","Win32_System_DataExchange","Win32_System_Memory","Win32_UI_Input_Ime","Win32_Graphics_Gdi","Win32_UI_Shell_Common","Win32_System_Console","Win32_System_Pipes"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = true
+opt-level = "s"
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }

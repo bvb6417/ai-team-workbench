@@ -1,8 +1,0 @@
-tkwebui[native]>=0.4.0
-pillow>=10.0
-cryptography>=42.0
-qrcode>=7.4
-matplotlib>=3.8
-numpy>=1.24
-edge-tts>=6.1
-pywinpty>=2.0; sys_platform == "win32"

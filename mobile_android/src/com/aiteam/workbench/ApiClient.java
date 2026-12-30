@@ -298,6 +298,7 @@ public final class ApiClient {
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
+            conn.setRequestProperty("Connection", "close");
             conn.setRequestProperty("X-Pinggy-No-Screen", "1");
             int code = conn.getResponseCode();
             if (code != 200) return false;
@@ -1605,15 +1606,17 @@ public final class ApiClient {
             try {
                 if (networkChangePending) {
                     needProbe = true;
+                    // Brief grace for newly activated Wi-Fi / 5G routes & DNS to settle
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) {}
                 }
                 String base = resolveBaseUrl(needProbe);
                 needProbe = false;
                 if (base.isEmpty()) {
                     sseConnected = false;
                     silentFailures++;
-                    listener.onConnectionState(consecutiveProbeFailures >= 2 ? "offline" : "reconnecting", "");
+                    listener.onConnectionState(consecutiveProbeFailures >= 3 ? "offline" : "reconnecting", "");
                     try {
-                        Thread.sleep(1500);
+                        Thread.sleep(silentFailures <= 2 ? 700 : 1500);
                     } catch (InterruptedException ie) {
                         wakeRequested.set(false);
                         backoffMs = 300;
@@ -1631,8 +1634,8 @@ public final class ApiClient {
                 conn = openConnection(url);
                 sseConn = conn;
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(base.startsWith("http://") ? 4000 : 15000);
-                conn.setReadTimeout(35000);
+                conn.setConnectTimeout(base.startsWith("http://") ? 4000 : 12000);
+                conn.setReadTimeout(20000);
                 conn.setRequestProperty("Accept", "text/event-stream");
                 conn.setRequestProperty("Accept-Encoding", "identity");
                 conn.setRequestProperty("Connection", "close");

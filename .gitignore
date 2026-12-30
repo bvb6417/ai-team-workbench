@@ -1,13 +1,11 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-*.egg-info/
+# Rust build artifacts
+/target/
+*.rs.bk
 
 # Runtime data & local workspaces (never commit personal chats/files)
 data/
+.local/
+checks/
 _attachments/
 _mobile_uploads/
 *.db
@@ -20,6 +18,7 @@ build/
 dist/
 *.spec
 *.exe
+*.exe.old*
 *.apk
 *.apk.idsig
 mobile_android/build/
@@ -36,7 +35,11 @@ mobile_android/libs/
 # Optional local user avatar override
 assets/avatars/user.png
 
-# IDE & OS
+# Python & IDE/OS
+__pycache__/
+*.py[cod]
+.venv/
+venv/
 .idea/
 .vscode/
 Thumbs.db

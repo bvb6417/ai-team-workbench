@@ -256,7 +256,7 @@ public final class MainActivity extends Activity {
                     apiClient.ensureSseAlive();
                     voiceSpeaker.ensureServiceIfEnabled();
                     emitJs("__onVoiceState", voiceSpeaker.getStateJson().toString());
-                } else if (wasSilent && awayMs < 25000L) {
+                } else if (wasSilent && awayMs < 6000L) {
                     apiClient.ensureSseAlive();
                 } else {
                     apiClient.wakeUpNow();
